@@ -387,7 +387,7 @@ func (f *trackersFake) answer(t *testing.T, call xmlrpcMethodCall) string {
 			if trackers := f.trackers(i); len(trackers) > 0 {
 				rows = append(rows, result(stringValue(trackers[0])))
 			} else {
-				rows = append(rows, fault(-501, "Could not find tracker."))
+				rows = append(rows, fault(-501, "Invalid index."))
 			}
 		}
 		return arrayResponse(rows...)
@@ -515,9 +515,15 @@ func TestCountAsksForTheSizeOfAView(t *testing.T) {
 
 // GetTorrents returns the torrents there are, in the order asked for.
 func TestGetTorrentsLeavesOutMissingOnes(t *testing.T) {
+	for _, words := range missingFaults {
+		t.Run(words.version, func(t *testing.T) { testGetTorrents(t, words) })
+	}
+}
+
+func testGetTorrents(t *testing.T, words missingFault) {
 	second := strings.Repeat("B", 40)
 	loaded := map[string]map[string]string{testHash: torrentValues("first", testHash), second: torrentValues("second", second)}
-	requests, broken := 0, ""
+	requests, broken, trackerless := 0, "", ""
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		requests++
 		var results []string
@@ -525,9 +531,11 @@ func TestGetTorrentsLeavesOutMissingOnes(t *testing.T) {
 			hash, _, _ := strings.Cut(nested.params[0], ":")
 			switch values := loaded[hash]; {
 			case values == nil:
-				results = append(results, fault(-501, "Could not find info-hash."))
+				results = append(results, fault(words.code, words.torrent))
 			case nested.method == broken:
 				results = append(results, fault(-503, "broken"))
+			case nested.method == "t.url" && hash == trackerless:
+				results = append(results, fault(words.code, words.tracker))
 			case nested.method == "t.url":
 				results = append(results, result(stringValue("https://"+hash[:4]+".invalid/")))
 			default:
@@ -543,6 +551,11 @@ func TestGetTorrentsLeavesOutMissingOnes(t *testing.T) {
 	if torrents[0].Tracker == nil || torrents[0].Tracker.Host != "bbbb.invalid" && torrents[0].Tracker.Host != "BBBB.invalid" {
 		t.Errorf("tracker = %v", torrents[0].Tracker)
 	}
+	trackerless = second
+	if torrents, err := client.GetTorrents(second, testHash); err != nil || namesIn(torrents) != "second first" || torrents[0].Tracker != nil || torrents[1].Tracker == nil {
+		t.Errorf("a torrent without a tracker: %s, %v", namesIn(torrents), err)
+	}
+	requests = 1
 	if torrents, err := client.GetTorrents(); err != nil || len(torrents) != 0 || requests != 1 {
 		t.Errorf("no hashes gave %v, %v after %d requests", torrents, err, requests)
 	}

@@ -626,12 +626,10 @@ func parseTracker(answer answer) (*url.URL, error) {
 	return trackerURL(address), nil
 }
 
-// isMissingTracker reports rTorrent's faults for a tracker that is not there,
-// or whose torrent is not.
+// isMissingTracker reports rTorrent's faults for a tracker that is not there, in
+// the words of 0.9 or of later versions, or whose torrent is not.
 func isMissingTracker(fault *XMLRPCFault) bool {
-	message := strings.ToLower(fault.Message)
-	return isMissingTarget(fault) || fault.Code == -501 &&
-		(strings.Contains(message, "could not find tracker") || strings.Contains(message, "no tracker"))
+	return isMissingTarget(fault) || fault.says("invalid index") || fault.says("index not found")
 }
 
 // trackerURL parses a tracker's address, which torrents can carry malformed.

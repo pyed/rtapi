@@ -186,7 +186,10 @@ v1.4.0 refuses a load's `Dir` or `Label` that rTorrent would run as a command
 exists.
 
 v1.5.0 makes calls on more than 2,000 torrents work with rTorrent's default
-request limit, and lists with malformed tracker addresses. It adds
+request limit, and lists with malformed tracker addresses. `ErrNotFound` works
+with rTorrent 0.10 and later, too, which word that fault differently, and a
+torrent without a tracker no longer makes `GetTorrent`, `Torrents`, and
+`Trackers` fail. It adds
 `BatchError`, `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`,
 `ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
 `Transfer.Started`, and `Torrent`'s `DownTotal`, `Left`, `Partial`, `Peers`,

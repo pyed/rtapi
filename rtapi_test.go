@@ -542,51 +542,54 @@ func TestSpeedsWithError(t *testing.T) {
 	}
 }
 
-func TestTrackerlessTorrentRemainsListable(t *testing.T) {
-	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
-		switch call.MethodName {
-		case "d.multicall2":
-			return arrayResponse(torrentRow("tracked", testHash), torrentRow("trackerless", strings.Repeat("B", 40)))
-		case "system.multicall":
-			return arrayResponse(result(stringValue("udp://tracker.invalid:80")), fault(-501, "Could not find info-hash."))
-		default:
-			t.Errorf("unexpected method %q", call.MethodName)
-			return topLevelFault(-1, "unexpected")
-		}
-	})
-
-	torrents, err := client.Torrents()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(torrents) != 2 || torrents[0].Name != "tracked" {
-		t.Fatalf("torrent rows changed order or were lost: %#v", torrents)
-	}
-	if torrents[0].Tracker == nil || torrents[1].Tracker != nil {
-		t.Fatalf("unexpected trackers: %#v, %#v", torrents[0].Tracker, torrents[1].Tracker)
-	}
-
-	failing := testClient(t, func(_ string, call xmlrpcMethodCall) string {
-		if call.MethodName == "d.multicall2" {
-			return arrayResponse(torrentRow("one", testHash))
-		}
-		return arrayResponse(fault(-500, "permission denied"))
-	})
-	if _, err := failing.Torrents(); err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("unexpected tracker fault was hidden: %v", err)
-	}
+// A missingFault is what a version of rTorrent answers for a torrent, and for
+// a tracker of a torrent, that it does not have.
+type missingFault struct {
+	version          string
+	code             int
+	torrent, tracker string
 }
 
-func TestTrackerMissingRequiresFaultCode(t *testing.T) {
-	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
-		if call.MethodName == "d.multicall2" {
-			return arrayResponse(torrentRow("one", testHash))
-		}
-		return arrayResponse(fault(-500, "no tracker"))
-	})
+var missingFaults = []missingFault{
+	{"0.9.8", -501, "Could not find info-hash.", "Invalid index."},
+	{"0.16", -500, "invalid parameters: info-hash not found", "invalid parameters: index not found"},
+}
 
-	if _, err := client.Torrents(); err == nil || !strings.Contains(err.Error(), "no tracker") {
-		t.Fatalf("non--501 tracker fault was hidden: %v", err)
+// A torrent without a tracker, or removed since it was listed, is listed
+// without one; any other fault is an error.
+func TestTrackerlessTorrentRemainsListable(t *testing.T) {
+	list := func(answer string) (Torrents, error) {
+		return testClient(t, func(_ string, call xmlrpcMethodCall) string {
+			switch call.MethodName {
+			case "d.multicall2":
+				return arrayResponse(torrentRow("tracked", testHash), torrentRow("trackerless", strings.Repeat("B", 40)))
+			case "system.multicall":
+				return arrayResponse(result(stringValue("udp://tracker.invalid:80")), answer)
+			default:
+				t.Errorf("unexpected method %q", call.MethodName)
+				return topLevelFault(-1, "unexpected")
+			}
+		}).Torrents()
+	}
+	for _, words := range missingFaults {
+		for _, message := range []string{words.torrent, words.tracker} {
+			torrents, err := list(fault(words.code, message))
+			if err != nil {
+				t.Errorf("%s: %q: %v", words.version, message, err)
+				continue
+			}
+			if len(torrents) != 2 || torrents[0].Name != "tracked" {
+				t.Fatalf("torrent rows changed order or were lost: %#v", torrents)
+			}
+			if torrents[0].Tracker == nil || torrents[1].Tracker != nil {
+				t.Errorf("%s: %q: trackers: %#v, %#v", words.version, message, torrents[0].Tracker, torrents[1].Tracker)
+			}
+		}
+	}
+	for _, message := range []string{"permission denied", "no tracker"} {
+		if _, err := list(fault(-501, message)); err == nil || !strings.Contains(err.Error(), message) {
+			t.Errorf("a tracker's fault was hidden: %v", err)
+		}
 	}
 }
 
@@ -714,6 +717,12 @@ func TestGetTorrentRequestsOnlyThatTorrent(t *testing.T) {
 // ErrNotFound tells a torrent rTorrent does not have from other failures, in
 // single calls and in multicalls, and keeps the fault for errors.As.
 func TestErrNotFoundMarksOnlyMissingTorrents(t *testing.T) {
+	for _, words := range missingFaults {
+		t.Run(words.version, func(t *testing.T) { testErrNotFound(t, words) })
+	}
+}
+
+func testErrNotFound(t *testing.T, words missingFault) {
 	missing, refused := strings.Repeat("F", 40), strings.Repeat("E", 40)
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		target := ""
@@ -724,11 +733,11 @@ func TestErrNotFoundMarksOnlyMissingTorrents(t *testing.T) {
 		case call.MethodName == "system.multicall":
 			calls := nestedCalls(call)
 			if calls[0].params[0] == missing {
-				return arrayResponse(fault(-501, "Could not find info-hash."))
+				return arrayResponse(fault(words.code, words.torrent))
 			}
 			return arrayResponse(fault(-503, "permission denied"))
 		case target == missing:
-			return topLevelFault(-501, "Could not find info-hash.")
+			return topLevelFault(words.code, words.torrent)
 		default:
 			return topLevelFault(-503, "permission denied")
 		}
@@ -743,7 +752,7 @@ func TestErrNotFoundMarksOnlyMissingTorrents(t *testing.T) {
 	} {
 		err := test.call(missing)
 		var rpcFault *XMLRPCFault
-		if !errors.Is(err, ErrNotFound) || !errors.As(err, &rpcFault) || rpcFault.Code != -501 || errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, ErrNotFound) || !errors.As(err, &rpcFault) || rpcFault.Code != int64(words.code) || errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("%s of a missing torrent: %v", test.name, err)
 		}
 		if err := test.call(refused); err == nil || errors.Is(err, ErrNotFound) {

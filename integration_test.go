@@ -187,6 +187,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 			t.Errorf("trackers of 3,000 torrents that have %d: %v, %v", each, library[2999].Tracker, err)
 		}
 	}
+	checkTrackerless(t, rt)
 	checkConditions(t, rt, address)
 	loadLarge(t, rt)
 	all, err := rt.TorrentsContext(ctx)
@@ -282,6 +283,36 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	hashes, err := rt.HashesContext(ctx)
 	if err != nil || slices.Contains(hashes, singleHash) || slices.Contains(hashes, multiHash) {
 		t.Fatalf("after DeleteMetadata, hashes = %v, %v", hashes, err)
+	}
+}
+
+// checkTrackerless loads a torrent without a tracker rTorrent knows how to
+// reach, which it keeps without any, and checks that it is described all the
+// same, alone and among others.
+func checkTrackerless(t *testing.T, rt *Rtorrent) {
+	t.Helper()
+	ctx := context.Background()
+	data, hash := testTorrent(map[string]any{"name": "trackerless", "length": 1000}, "wss://tracker.invalid/announce")
+	if err := rt.DownloadRawContext(ctx, data, &DotTorrentWithOptions{Stopped: true, Dir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	waitLoaded(t, rt, hash)
+	defer func() {
+		if err := rt.DeleteMetadataContext(ctx, &Torrent{Hash: hash}); err != nil {
+			t.Error(err)
+		}
+	}()
+	if torrent, err := rt.GetTorrentContext(ctx, hash); err != nil || torrent.Tracker != nil || torrent.TrackerCount != 0 {
+		t.Errorf("GetTorrent of a torrent without trackers = %+v, %v", torrent, err)
+	}
+	for _, count := range []int{1, listedTrackers} {
+		torrents := make(Torrents, count)
+		for i := range torrents {
+			torrents[i] = &Torrent{Hash: hash}
+		}
+		if err := rt.TrackersContext(ctx, torrents); err != nil || torrents[count-1].Tracker != nil {
+			t.Errorf("trackers of %d torrents without any: %v, %v", count, torrents[count-1].Tracker, err)
+		}
 	}
 }
 

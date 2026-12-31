@@ -574,9 +574,11 @@ func markFault(fault *XMLRPCFault, err error) error {
 	return err
 }
 
-// isMissingTarget reports rTorrent's fault for a hash it has not loaded.
+// isMissingTarget reports rTorrent's fault for a hash it has not loaded, in the
+// words of 0.9 or of later versions. The code tells nothing: it is -501 or
+// -500, depending on the version and on how it was built.
 func isMissingTarget(fault *XMLRPCFault) bool {
-	return fault.Code == -501 && strings.Contains(strings.ToLower(fault.Message), "info-hash")
+	return fault.says("could not find info-hash") || fault.says("info-hash not found")
 }
 
 // isTooLarge reports the fault for a request over network.xmlrpc.size_limit,
@@ -590,6 +592,11 @@ func isTooLarge(fault *XMLRPCFault) bool {
 type XMLRPCFault struct {
 	Code    int64
 	Message string
+}
+
+// says reports whether the fault's message contains words, given in lower case.
+func (f *XMLRPCFault) says(words string) bool {
+	return strings.Contains(strings.ToLower(f.Message), words)
 }
 
 func (f *XMLRPCFault) Error() string {
