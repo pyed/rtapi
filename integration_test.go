@@ -680,6 +680,38 @@ func checkMove(t *testing.T, rt *Rtorrent) {
 		t.Error(err)
 	}
 
+	// Torrents that were never started, so that they have no files: rTorrent
+	// makes them in the new folder, of which it could not make all.
+	for name, files := range map[string]any{"later.bin": nil, "Later": []any{map[string]any{"length": len(data), "path": []any{"deep", "later.bin"}}}} {
+		info := map[string]any{"name": name, "piece length": 16384, "pieces": pieceSums(data)}
+		if info["length"] = len(data); files != nil {
+			delete(info, "length")
+			info["files"] = files
+		}
+		sum := sha1.Sum(bencode(info))
+		hash := strings.ToUpper(hex.EncodeToString(sum[:]))
+		load(bencode(map[string]any{"info": info, "announce": "http://later.invalid/announce"}), hash, in, true)
+		do("move a torrent without data", rt.MoveDataContext(ctx, dir, "films/later/on", &Torrent{Hash: hash}))
+		want := path.Join(dir, "films/later/on")
+		if files != nil {
+			want = path.Join(want, name)
+		}
+		if torrent := waitChecked(t, rt, hash); torrent.Directory != want || torrent.Active {
+			t.Errorf("a torrent without data that moved: %+v", torrent)
+		}
+		do("start", rt.StartContext(ctx, &Torrent{Hash: hash}))
+		if torrent := waitChecked(t, rt, hash); !torrent.Active || torrent.Path != path.Join(dir, "films/later/on", name) {
+			t.Errorf("a torrent without data that moved does not start: %+v", torrent)
+		}
+		file := path.Join(want, name)
+		if files != nil {
+			file = path.Join(want, "deep", "later.bin")
+		}
+		if _, err := os.Stat(file); err != nil {
+			t.Error(err)
+		}
+	}
+
 	// What does not work changes nothing.
 	write(path.Join(dir, "taken", "Show"), nil)
 	for base, says := range map[string]string{path.Join(dir, "taken"): "something", path.Join(dir, "gone"): "no folder", "/dev/shm": "not on one file system"} {

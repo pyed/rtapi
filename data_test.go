@@ -56,6 +56,7 @@ type hosted struct {
 	path                          string
 	active, open, checking, state bool
 	saved                         string // the directory after a crash
+	done                          uint64 // how many bytes it has
 	// trackers are its tracker, like knowsItRuns, each time it is asked about.
 	trackers []string
 	list     []Tracker // its trackers, when asked for their addresses
@@ -83,7 +84,7 @@ func (h *host) add(hash, name, directory string, multi bool, files ...string) *T
 	for _, file := range files {
 		h.write(file, name)
 	}
-	torrent := &hosted{name: name, directory: path.Join(h.root, directory), multi: multi}
+	torrent := &hosted{name: name, directory: path.Join(h.root, directory), multi: multi, done: 1}
 	torrent.saved = torrent.directory
 	h.torrents[hash] = torrent
 	return &Torrent{Hash: hash}
@@ -207,7 +208,10 @@ func (h *host) nested(call nestedCall) string {
 		if answer, ok := h.read(torrent, hash, call.method); ok {
 			return result(answer)
 		}
-		_, err := h.command(torrent, call.method+"=")
+		command, err := command(call.method, call.params[1:]...)
+		if err == nil {
+			_, err = h.command(torrent, command)
+		}
 		if err != nil {
 			return fault(-503, err.Error())
 		}
@@ -239,6 +243,7 @@ func (h *host) read(torrent *hosted, hash, getter string) (string, bool) {
 	values["d.is_multi_file"] = number[torrent.multi]
 	values["d.is_active"] = number[torrent.active]
 	values["d.hashing"] = number[torrent.checking]
+	values["d.completed_bytes"] = intValue(torrent.done)
 	value, ok := values[getter]
 	return value, ok
 }
@@ -671,6 +676,54 @@ func TestMoveDataFindsASingleFile(t *testing.T) {
 		torrent := h.torrents[testHash]
 		if got := h.files(); got != "in/ out/film.mkv=film.mkv" || torrent.path != h.root+"/out/film.mkv" || torrent.open {
 			t.Errorf("with the path %q, files are %s, and the torrent is %+v", stale, got, torrent)
+		}
+	}
+}
+
+// A torrent that was never started has no files yet. rTorrent only has to know
+// where it is to put them, and makes no more than the last of its folders.
+func TestMoveDataOfATorrentWithoutAny(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		h, client := newHost(t)
+		directory, want := "in", "tv/new"
+		if multi {
+			directory, want = "in/show", "tv/new/show"
+		}
+		show := h.add(testHash, "show", directory, multi, "in/other", "taken/show")
+		again := h.add(otherHash, "again", directory, multi)
+		for _, hash := range []string{testHash, otherHash} {
+			h.torrents[hash].done, h.torrents[hash].name = 0, "show"
+		}
+		h.torrents[testHash].active = true
+		if err := client.MoveData(h.root, "tv/new", show, again); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.files(); got != "in/other=show taken/show=show tv/new/" {
+			t.Errorf("files are %s", got)
+		}
+		for hash, active := range map[string]bool{testHash: true, otherHash: false} {
+			torrent := h.torrents[hash]
+			if want := path.Join(h.root, want); torrent.directory != want || torrent.saved != want || torrent.active != active || torrent.open != active {
+				t.Errorf("%s is %+v", hash, torrent)
+			}
+		}
+		// Some of it has to be somewhere once there is some, what is there of others
+		// is not for it, and rTorrent says itself what it does not take.
+		h.changes = nil
+		h.torrents[otherHash].done = 1
+		if err := client.MoveData(h.root, "in", show, again); err == nil || !strings.Contains(err.Error(), "there is no data at "+path.Join(h.root, want)) || h.changes != nil {
+			t.Errorf("with data that is not there: %v, after %q", err, h.changes)
+		}
+		h.torrents[otherHash].done = 0
+		if err := client.MoveData(h.root, "taken", show, again); err == nil || !strings.HasSuffix(err.Error(), "there is something at "+h.root+"/taken/show already") || h.changes != nil {
+			t.Errorf("where something is: %v, after %q", err, h.changes)
+		}
+		if err := client.MoveData(h.root+"/gone", "in", show, again); err == nil || h.changes != nil {
+			t.Errorf("into a folder that is not there: %v, after %q", err, h.changes)
+		}
+		h.refuses = "show"
+		if err := client.MoveData(h.root, "in", show, again); err == nil || !strings.Contains(err.Error(), "is protected") || !h.torrents[testHash].active || h.torrents[otherHash].active {
+			t.Errorf("when rTorrent refuses the folder: %v", err)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -28,9 +29,9 @@ no() {
 	exit
 }
 [ ! -L "$1" ] || no "$1 is a symbolic link"
-file=$(find "$1" -type f 2>/dev/null | head -n 1)
-[ -n "$file" ] || no "there is no data at $1"
 [ ! -e "$4" ] && [ ! -L "$4" ] || no "there is something at $4 already"
+file=$(find "$1" -type f 2>/dev/null | head -n 1)
+[ -n "$file" ] || no "` + noData + `$1"
 [ -w "${1%/*}/" ] || no "rTorrent may not write to ${1%/*}/"
 [ ! -d "$1" ] || [ -w "$1" ] || no "rTorrent may not write to $1"
 [ -d "$2" ] || no "there is no folder $2"
@@ -42,6 +43,7 @@ why=$(ln "$file" "$3/.rtapi-$$" 2>&1) || {
 	no "$1 and $3 are not on one file system, or it has no hard links: ${why##*: }"
 }
 rm "$3/.rtapi-$$"`
+	noData = "there is no data at "
 	// moved succeeds once the data that was at $1 is at $2. rename puts it
 	// there, unless something else is, and succeeds as well when it is run for
 	// the next torrent with that data.
@@ -119,7 +121,8 @@ func (r *Rtorrent) shell(ctx context.Context, execute, script string, arguments 
 // does not answer that request, it has moved all of it or nothing.
 //
 // The folder of a multi-file torrent moves with everything in it. It is for the
-// caller to know whether other torrents have data there.
+// caller to know whether other torrents have data there. Torrents that have no
+// data yet, as when they were never started, only get the folder.
 func (r *Rtorrent) MoveData(base, folder string, ts ...*Torrent) error {
 	return r.MoveDataContext(context.Background(), base, folder, ts...)
 }
@@ -163,10 +166,15 @@ func (r *Rtorrent) moveData(ctx context.Context, base, folder string, ts []*Torr
 		}
 		return err
 	}
-	if err := possible(); err != nil {
+	err = possible()
+	nothing := err != nil && strings.HasPrefix(err.Error(), noData) && !slices.ContainsFunc(torrents, func(torrent *Torrent) bool { return torrent.Completed > 0 })
+	if nothing {
+		err = r.MakeDirectoryContext(ctx, base, inside)
+	}
+	if err != nil {
 		return err
 	}
-	calls, err := moveCalls(torrents, from, to)
+	calls, err := moveCalls(torrents, from, to, nothing)
 	if err != nil {
 		return err
 	}
@@ -196,7 +204,7 @@ func (r *Rtorrent) moveData(ctx context.Context, base, folder string, ts []*Torr
 		return nil
 	case len(torrents):
 		// The shell says more than rTorrent does, which says that it failed.
-		if err := possible(); err != nil {
+		if err := possible(); err != nil && !nothing {
 			return err
 		}
 		return fmt.Errorf("from %s to %s: %w", from, to, err)
@@ -204,11 +212,11 @@ func (r *Rtorrent) moveData(ctx context.Context, base, folder string, ts []*Torr
 	return fmt.Errorf("the data is at %s now, but rTorrent did not take %s there: %w", to, refused[0].Name, err)
 }
 
-// moveCalls are the calls that move the data of torrents: two for each that
-// close it, then one for each that moves it, whose answers say whether that
-// worked, and then those that take back what did not, and start the torrents
-// that ran.
-func moveCalls(torrents Torrents, from, to string) ([]methodCall, error) {
+// moveCalls are the calls that move the data of torrents, or only have rTorrent
+// expect it elsewhere when there is nothing: two for each that close it, then one
+// for each that moves it, whose answers say whether that worked, and then those
+// that take back what did not, and start the torrents that ran.
+func moveCalls(torrents Torrents, from, to string, nothing bool) ([]methodCall, error) {
 	var calls, moves, undos, ends []methodCall
 	for _, torrent := range torrents {
 		calls = append(calls, newCall("d.stop", torrent.Hash), newCall("d.close", torrent.Hash))
@@ -232,9 +240,13 @@ func moveCalls(torrents Torrents, from, to string) ([]methodCall, error) {
 		// something, or else its third. Setting the directory returns nothing,
 		// so the data is renamed next. When rTorrent does not accept the
 		// directory, branch fails there, and nothing is renamed.
-		moves = append(moves, newCall("branch", torrent.Hash, commands[0], "", commands[1]))
-		// A script that fails returns something.
-		undos = append(undos, newCall("branch", torrent.Hash, commands[2], commands[3]))
+		if nothing {
+			moves = append(moves, newCall("d.directory_base.set", torrent.Hash, directory))
+		} else {
+			moves = append(moves, newCall("branch", torrent.Hash, commands[0], "", commands[1]))
+			// A script that fails returns something.
+			undos = append(undos, newCall("branch", torrent.Hash, commands[2], commands[3]))
+		}
 		if torrent.Active {
 			ends = append(ends, newCall("d.start", torrent.Hash))
 		} else {
