@@ -623,6 +623,8 @@ func checkMove(t *testing.T, rt *Rtorrent) {
 	if torrent := waitChecked(t, rt, singleHash); !torrent.Active || torrent.Percent != "100%" {
 		t.Fatalf("a torrent whose data is there: %+v", torrent)
 	}
+	checkMetainfo(t, rt, singleHash)
+	checkMetainfo(t, rt, twinHash)
 	// rTorrent does not look at data again that has the date it knows, or it
 	// would miss this.
 	file := path.Join(in, name)
@@ -702,6 +704,27 @@ func checkMove(t *testing.T, rt *Rtorrent) {
 	if entries, err := os.ReadDir(in); err != nil || len(entries) != 0 {
 		t.Errorf("the folder everything was in holds %v, %v", entries, err)
 	}
+}
+
+// checkMetainfo checks that Metainfo returns the info dictionary that a torrent
+// was loaded with, which its hash is of.
+func checkMetainfo(t *testing.T, rt *Rtorrent, hash string) {
+	t.Helper()
+	start := time.Now()
+	data, err := rt.Metainfo(hash)
+	took := time.Since(start)
+	if err != nil {
+		t.Errorf("the .torrent file of %s: %v", hash, err)
+		return
+	}
+	_, info, found := bytes.Cut(data, []byte("4:infod"))
+	for end := len(info); found && end >= 0; end-- { // where it ends, a test need not know
+		if sum := sha1.Sum(append([]byte("d"), info[:end]...)); strings.EqualFold(hex.EncodeToString(sum[:]), hash) {
+			t.Logf("the .torrent file of %s has %d bytes, read in %s", hash, len(data), took.Round(time.Millisecond))
+			return
+		}
+	}
+	t.Errorf("the .torrent file of %s is that of another: %q", hash, data)
 }
 
 // waitChecked returns the torrent with hash once rTorrent has checked its data.

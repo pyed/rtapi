@@ -1,6 +1,7 @@
 package rtapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ type host struct {
 
 	// hangsUp has it close the connection once it has moved something.
 	hangsUp bool
+	session string // session.path
 
 	mu       sync.Mutex
 	torrents map[string]*hosted
@@ -134,6 +136,8 @@ func (h *host) answer(_ string, call xmlrpcMethodCall) string {
 		torrent := h.torrents[*call.Params[0].Value.String]
 		return arrayResponse(rowOf(map[string]string{"f.path": stringValue(torrent.name), "f.size_bytes": intValue(1),
 			"f.size_chunks": intValue(1), "f.completed_chunks": intValue(1), "f.priority": intValue(1)}, fileFields))
+	case "session.path":
+		return response(stringValue(h.session))
 	case "execute.capture_nothrow", "execute.raw":
 		var words []string
 		for _, param := range call.Params[1:] {
@@ -646,5 +650,69 @@ func TestMoveDataWithoutAnAnswer(t *testing.T) {
 	defer h.mu.Unlock()
 	if got := h.files(); got != "in/ out/film/a.mkv=film" || h.torrents[testHash].saved != h.root+"/out/film" {
 		t.Errorf("files are %s, and rTorrent has the torrent in %s", got, h.torrents[testHash].saved)
+	}
+}
+
+func TestMetainfo(t *testing.T) {
+	h, client := newHost(t)
+	// Every byte there is, and more than a line of base64.
+	torrent := make([]byte, 5000)
+	for i := range torrent {
+		torrent[i] = byte(i)
+	}
+	h.session = h.root + "/it's a $session/"
+	h.write("it's a $session/"+testHash+".torrent", string(torrent))
+	for _, hash := range []string{testHash, strings.ToLower(testHash)} {
+		if got, err := client.Metainfo(hash); err != nil || !bytes.Equal(got, torrent) {
+			t.Errorf("Metainfo(%s) returned %d bytes, %v", hash, len(got), err)
+		}
+	}
+
+	h.write("it's a $session/"+otherHash+".torrent", "")
+	session := h.session
+	for _, test := range []struct{ session, hash, says string }{
+		{session, strings.Repeat("C", 40), "rTorrent cannot read " + session + strings.Repeat("C", 40) + ".torrent"},
+		{session, otherHash, "it is empty"},
+		{"", testHash, "rTorrent has no session directory"},
+		{session, testHash[:39], "is not an info-hash"},
+		{session, "../" + testHash[3:], "is not an info-hash"},
+		{session, testHash + "00", "is not an info-hash"},
+		{session, "", "is not an info-hash"},
+	} {
+		h.session = test.session
+		if data, err := client.Metainfo(test.hash); err == nil || data != nil || !strings.Contains(err.Error(), test.says) {
+			t.Errorf("Metainfo(%q) in %q = %q, %v, want %q", test.hash, test.session, data, err, test.says)
+		}
+	}
+	h.session = session
+
+	// A program that fails half way, or is not there.
+	h.tool("base64", "echo QUJD; exit 1")
+	if data, err := client.Metainfo(testHash); err == nil || data != nil || !strings.Contains(err.Error(), "rTorrent has no base64 to read files with") {
+		t.Errorf("without base64: %q, %v", data, err)
+	}
+}
+
+func TestMetainfoWithoutAnAnswer(t *testing.T) {
+	for _, refused := range []string{"session.path", "execute.capture_nothrow"} {
+		client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+			if call.MethodName == refused {
+				return topLevelFault(-506, "Method '"+refused+"' not defined")
+			}
+			return response(stringValue("/session/"))
+		})
+		if data, err := client.Metainfo(testHash); err == nil || data != nil || !strings.Contains(err.Error(), "not defined") {
+			t.Errorf("without %s: %q, %v", refused, data, err)
+		}
+	}
+	// What the shell says is not what it was asked for.
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		if call.MethodName == "session.path" {
+			return response(stringValue("/session/"))
+		}
+		return response(stringValue("not base64 at all"))
+	})
+	if data, err := client.Metainfo(testHash); err == nil {
+		t.Errorf("nonsense was read as %q", data)
 	}
 }

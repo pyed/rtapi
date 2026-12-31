@@ -154,6 +154,9 @@ stay within the 512 KiB rTorrent accepts by default.
   stops the torrent, renames its data, and starts it again, all within one
   request, and when any of that fails, everything is where it was. Data is never
   copied or overwritten, so both folders have to be on one file system.
+- `Metainfo` returns the `.torrent` file that rTorrent keeps of a torrent in its
+  session directory, magnet links included once they have their metadata. It
+  holds what rTorrent has no command for, such as the hashes of the pieces.
 - `Torrent.TrackerCount` is how many trackers a torrent lists. `Message` is
   what the last tracker to answer said, which need not be the first.
   `Tracker` is the first tracker's address. Of an address that does not parse,
@@ -214,8 +217,8 @@ torrent without a tracker no longer makes `GetTorrent`, `Torrents`, and
 closed, or that failed to start before, and torrents rTorrent stopped for an
 error are in the state `Error`. It adds `BatchError`, `HTTPError`,
 `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`, `MakeDirectory`,
-`MoveData`, `ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
-`Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
+`MoveData`, `Metainfo`, `ListOptions.Fields` and `ListOptions.Where`, `Count`,
+`GetTorrents`, `Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
 `DownTotal`, `Left`, `Partial`, `Peers`, and `Seeds`. `ETA` no longer counts
 skipped files. Lists use less than half the memory, and the trackers of a large
 library come in one request that takes rTorrent a fraction of the time.

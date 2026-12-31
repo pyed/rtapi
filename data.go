@@ -2,6 +2,9 @@ package rtapi
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -44,6 +47,9 @@ rm "$3/.rtapi-$$"`
 	// the next torrent with that data.
 	moved  = `[ ! -e "$1" ] && [ -e "$2" ]`
 	rename = moved + ` || { [ ! -e "$2" ] && mv "$1" "$2"; }`
+	// readFile writes the file $1 in base64, since XML-RPC takes only text, or
+	// why it cannot, after a mark that is not in base64.
+	readFile = `if [ -r "$1" ]; then base64 < "$1" || echo "!has no base64 to read files with"; else echo "!cannot read $1"; fi`
 )
 
 // MakeDirectory makes folder, a path inside base, and the folders between, on
@@ -297,4 +303,56 @@ func command(name string, arguments ...string) (string, error) {
 		}
 	}
 	return name + "=" + strings.Join(quoted, ","), nil
+}
+
+// Metainfo returns the .torrent file of a torrent, as rTorrent keeps it in its
+// session directory. That holds what rTorrent has no command for, such as the
+// hashes of the torrent's pieces.
+//
+// It has rTorrent run a shell and wait for it, as MakeDirectory does.
+func (r *Rtorrent) Metainfo(hash string) ([]byte, error) {
+	return r.MetainfoContext(context.Background(), hash)
+}
+
+// MetainfoContext is Metainfo with a context.
+func (r *Rtorrent) MetainfoContext(ctx context.Context, hash string) ([]byte, error) {
+	data, err := r.metainfo(ctx, hash)
+	if err != nil {
+		return nil, fmt.Errorf("rtapi: read .torrent file: %w", err)
+	}
+	return data, nil
+}
+
+func (r *Rtorrent) metainfo(ctx context.Context, hash string) ([]byte, error) {
+	if raw, err := hex.DecodeString(hash); err != nil || len(raw) != sha1.Size {
+		return nil, fmt.Errorf("%q is not an info-hash", hash)
+	}
+	value, err := r.call(ctx, "session.path", newStringValue(""))
+	if err != nil {
+		return nil, err
+	}
+	session, err := value.stringValue()
+	switch {
+	case err != nil:
+		return nil, err
+	case session == "":
+		return nil, errors.New("rTorrent has no session directory")
+	}
+	value, err = r.shell(ctx, "execute.capture_nothrow", readFile, path.Join(session, strings.ToUpper(hash)+".torrent"))
+	if err != nil {
+		return nil, err
+	}
+	text, err := value.stringValue()
+	if err != nil {
+		return nil, err
+	}
+	text, why, failed := strings.Cut(text, "!")
+	if failed {
+		return nil, errors.New("rTorrent " + strings.TrimSpace(why))
+	}
+	data, err := base64.StdEncoding.DecodeString(text)
+	if err == nil && len(data) == 0 {
+		err = errors.New("it is empty")
+	}
+	return data, err
 }
