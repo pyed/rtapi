@@ -44,16 +44,17 @@ func (r *Rtorrent) FilesContext(ctx context.Context, hash string) ([]File, error
 	if strings.TrimSpace(hash) == "" {
 		return nil, fmt.Errorf("rtapi: torrent hash must not be empty")
 	}
-	params := []xmlrpcValue{newStringValue(hash), newStringValue("")}
+	params := []string{hash, ""}
 	for _, field := range fileFields {
-		params = append(params, newStringValue(field+"="))
+		params = append(params, field+"=")
 	}
-	value, err := r.call(ctx, "f.multicall", params...)
-	if err != nil {
-		return nil, fmt.Errorf("rtapi: list files: %w", err)
-	}
-	rows, err := value.arrayValues()
-	if err != nil {
+	// Until rTorrent opens a torrent, which it does not do with a stopped one
+	// when it starts, it counts no chunk of its files as completed, but knows
+	// how much of the torrent is.
+	var rows []xmlrpcValue
+	var size, completed uint64
+	calls := []methodCall{newCall("f.multicall", params...), newCall("d.size_bytes", hash), newCall("d.completed_bytes", hash)}
+	if err := r.get(ctx, calls, &rows, &size, &completed); err != nil {
 		return nil, fmt.Errorf("rtapi: list files: %w", err)
 	}
 	files := make([]File, 0, len(rows))
@@ -61,6 +62,9 @@ func (r *Rtorrent) FilesContext(ctx context.Context, hash string) ([]File, error
 		file, err := parseFile(i, row)
 		if err != nil {
 			return nil, fmt.Errorf("rtapi: parse file %d: %w", i, err)
+		}
+		if size > 0 && completed >= size {
+			file.CompletedChunks = file.Chunks
 		}
 		files = append(files, file)
 	}

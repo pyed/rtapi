@@ -215,7 +215,8 @@ with rTorrent 0.10 and later, too, which word that fault differently, and a
 torrent without a tracker no longer makes `GetTorrent`, `Torrents`, and
 `Trackers` fail. `Start` also starts torrents that are paused, that rTorrent
 closed, or that failed to start before, and torrents rTorrent stopped for an
-error are in the state `Error`. It adds `BatchError`, `HTTPError`,
+error are in the state `Error`. `Files` knows that a finished torrent's files
+are complete before rTorrent has opened it. It adds `BatchError`, `HTTPError`,
 `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`, `MakeDirectory`,
 `MoveData`, `Metainfo`, `ListOptions.Fields` and `ListOptions.Where`, `Count`,
 `GetTorrents`, `Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,

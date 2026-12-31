@@ -13,17 +13,22 @@ func fileRow(path string, size, chunks, completed uint64, priority int) string {
 		"</value><value>" + intValue(uint64(priority)) + "</value></data></array>"
 }
 
+// filesAnswer answers a request for the files of a torrent.
+func filesAnswer(size, completed uint64, rows ...string) string {
+	return arrayResponse(result(arrayValue(rows...)), result(intValue(size)), result(intValue(completed)))
+}
+
 func TestFilesListsEveryFile(t *testing.T) {
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
-		var params []string
-		for _, param := range call.Params {
-			params = append(params, *param.Value.String)
+		want := []nestedCall{
+			{"f.multicall", []string{testHash, "", "f.path=", "f.size_bytes=", "f.size_chunks=", "f.completed_chunks=", "f.priority="}},
+			{"d.size_bytes", []string{testHash}},
+			{"d.completed_bytes", []string{testHash}},
 		}
-		want := []string{testHash, "", "f.path=", "f.size_bytes=", "f.size_chunks=", "f.completed_chunks=", "f.priority="}
-		if call.MethodName != "f.multicall" || !reflect.DeepEqual(params, want) {
-			t.Errorf("request = %s %v", call.MethodName, params)
+		if calls := nestedCalls(call); !reflect.DeepEqual(calls, want) {
+			t.Errorf("asked for %v", calls)
 		}
-		return arrayResponse(fileRow("Show/e01.mkv", 1000, 4, 4, 1), fileRow("Show/sample.mkv", 10, 1, 0, 0))
+		return filesAnswer(1010, 1000, fileRow("Show/e01.mkv", 1000, 4, 4, 1), fileRow("Show/sample.mkv", 10, 1, 0, 0))
 	})
 	files, err := client.Files(testHash)
 	if err != nil {
@@ -38,6 +43,38 @@ func TestFilesListsEveryFile(t *testing.T) {
 	}
 	if !files[0].Complete() || files[1].Complete() {
 		t.Fatal("Complete is wrong")
+	}
+}
+
+// rTorrent counts the chunks of a torrent's files only once it opens the
+// torrent, as it does not with one that is stopped when it starts.
+func TestFilesOfATorrentThatIsNotOpen(t *testing.T) {
+	for _, test := range []struct {
+		size, completed uint64
+		complete        bool
+	}{{1010, 1010, true}, {1010, 1009, false}, {0, 0, false}} {
+		client := testClient(t, func(string, xmlrpcMethodCall) string {
+			return filesAnswer(test.size, test.completed, fileRow("e01.mkv", 1000, 4, 0, 1), fileRow("sample.mkv", 10, 1, 0, 0))
+		})
+		files, err := client.Files(testHash)
+		if err != nil || len(files) != 2 || files[0].Complete() != test.complete || files[1].Complete() != test.complete {
+			t.Errorf("with %d of %d bytes: %+v, %v", test.completed, test.size, files, err)
+		}
+	}
+}
+
+func TestFilesThatMakeNoSense(t *testing.T) {
+	for _, answer := range []string{
+		arrayResponse(result(intValue(1)), result(intValue(1)), result(intValue(1))),
+		filesAnswer(1, 1, intValue(1)),
+		filesAnswer(1, 1, arrayValue(stringValue("a.txt"))),
+		arrayResponse(result(arrayValue()), result(stringValue("many")), result(intValue(1))),
+		arrayResponse(result(arrayValue())),
+	} {
+		client := testClient(t, func(string, xmlrpcMethodCall) string { return answer })
+		if files, err := client.Files(testHash); err == nil {
+			t.Errorf("%s was read as %+v", answer, files)
+		}
 	}
 }
 

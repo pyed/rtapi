@@ -123,6 +123,10 @@ func response(value string) string {
 }
 
 func arrayResponse(values ...string) string {
+	return response(arrayValue(values...))
+}
+
+func arrayValue(values ...string) string {
 	var body strings.Builder
 	body.WriteString("<array><data>")
 	for _, value := range values {
@@ -131,7 +135,7 @@ func arrayResponse(values ...string) string {
 		body.WriteString("</value>")
 	}
 	body.WriteString("</data></array>")
-	return response(body.String())
+	return body.String()
 }
 
 func result(value string) string {
@@ -736,11 +740,15 @@ func testErrNotFound(t *testing.T, words missingFault) {
 		}
 		switch {
 		case call.MethodName == "system.multicall":
-			calls := nestedCalls(call)
-			if calls[0].params[0] == missing {
-				return arrayResponse(fault(words.code, words.torrent))
+			var answers []string
+			for _, nested := range nestedCalls(call) {
+				if nested.params[0] == missing {
+					answers = append(answers, fault(words.code, words.torrent))
+				} else {
+					answers = append(answers, fault(-503, "permission denied"))
+				}
 			}
-			return arrayResponse(fault(-503, "permission denied"))
+			return arrayResponse(answers...)
 		case target == missing:
 			return topLevelFault(words.code, words.torrent)
 		default:

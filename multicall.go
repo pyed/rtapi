@@ -129,7 +129,7 @@ func (r *Rtorrent) do(ctx context.Context, calls []methodCall) error {
 }
 
 // get makes calls and stores their results, in order, in targets, each a
-// *uint64 or a *string.
+// *uint64, a *string, or, for an array, a *[]xmlrpcValue.
 func (r *Rtorrent) get(ctx context.Context, calls []methodCall, targets ...any) error {
 	answers, err := r.multicall(ctx, calls)
 	if err != nil {
@@ -146,6 +146,8 @@ func (r *Rtorrent) get(ctx context.Context, calls []methodCall, targets ...any) 
 				*target, err = value.uint64Value()
 			case *string:
 				*target, err = value.stringValue()
+			case *[]xmlrpcValue:
+				*target, err = value.arrayValues()
 			}
 		}
 		if err != nil {

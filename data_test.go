@@ -132,10 +132,6 @@ func (h *host) answer(_ string, call xmlrpcMethodCall) string {
 			return ""
 		}
 		return arrayResponse(results...)
-	case "f.multicall":
-		torrent := h.torrents[*call.Params[0].Value.String]
-		return arrayResponse(rowOf(map[string]string{"f.path": stringValue(torrent.name), "f.size_bytes": intValue(1),
-			"f.size_chunks": intValue(1), "f.completed_chunks": intValue(1), "f.priority": intValue(1)}, fileFields))
 	case "session.path":
 		return response(stringValue(h.session))
 	case "execute.capture_nothrow", "execute.raw":
@@ -161,6 +157,10 @@ func (h *host) nested(call nestedCall) string {
 	torrent := h.torrents[hash]
 	if torrent == nil {
 		return fault(-501, "Could not find info-hash.")
+	}
+	if call.method == "f.multicall" {
+		return result(arrayValue(rowOf(map[string]string{"f.path": stringValue(torrent.name), "f.size_bytes": intValue(1),
+			"f.size_chunks": intValue(1), "f.completed_chunks": intValue(1), "f.priority": intValue(1)}, fileFields)))
 	}
 	if call.method != "branch" {
 		if answer, ok := h.read(torrent, hash, call.method); ok {
