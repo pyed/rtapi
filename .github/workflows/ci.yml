@@ -54,9 +54,17 @@ jobs:
           go-package: ./...
 
   rtorrent:
-    name: Against rTorrent
+    name: Against rTorrent from ${{ matrix.from }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu has 0.9.8, as most long-lived systems do. Alpine follows
+        # rTorrent's releases, which since 0.15 write XML-RPC themselves.
+        from: [ubuntu, alpine]
+    env:
+      FROM: ${{ matrix.from }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -65,8 +73,12 @@ jobs:
           cache: false
       - name: Start rTorrent
         run: |
-          sudo apt-get update
-          sudo apt-get install -y rtorrent
+          if [ "$FROM" = alpine ]; then
+            printf 'FROM alpine:edge\nRUN apk add --no-cache rtorrent\n' | docker build -q -t rtorrent -
+          else
+            sudo apt-get update
+            sudo apt-get install -y rtorrent
+          fi
           rt="$RUNNER_TEMP/rtorrent"
           mkdir -p "$rt/session" "$rt/downloads"
           cat > "$rt/rtorrent.rc" <<RC
@@ -83,7 +95,13 @@ jobs:
           cat > "$rt/start.sh" <<'START'
           rt="$RUNNER_TEMP/rtorrent"
           rm -f "$rt/rpc.socket"
-          rtorrent -n -o import="$rt/rtorrent.rc" >> "$rt/output.log" 2>&1 &
+          run=()
+          if [ "$FROM" = alpine ]; then
+            # docker passes on the signal that stops rTorrent.
+            run=(docker run --rm --network host --user "$(id -u):$(id -g)" -e "HOME=$rt"
+              -v "$RUNNER_TEMP:$RUNNER_TEMP" -v /tmp:/tmp rtorrent)
+          fi
+          "${run[@]}" rtorrent -n -o import="$rt/rtorrent.rc" >> "$rt/output.log" 2>&1 &
           echo $! > "$rt/rtorrent.pid"
           for _ in $(seq 100); do [ -S "$rt/rpc.socket" ] && exit 0; sleep 0.1; done
           cat "$rt/output.log"
@@ -111,3 +129,11 @@ jobs:
           RTAPI_TEST_RTORRENT: ${{ runner.temp }}/rtorrent/rpc.socket
           RTAPI_TEST_RESTART: after
         run: go test -count=1 -run IntegrationAcrossRestart -v ./...
+      - name: Time requests on 3,000 torrents
+        env:
+          RTAPI_TEST_RTORRENT: ${{ runner.temp }}/rtorrent/rpc.socket
+          RTAPI_TEST_LIBRARY: 3000
+        run: go test -count=1 -run IntegrationLargeLibrary -v ./...
+      - name: What rTorrent said
+        if: failure()
+        run: tail -50 "$RUNNER_TEMP/rtorrent/output.log"
