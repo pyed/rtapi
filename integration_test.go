@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -208,6 +211,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	checkConditions(t, rt, address)
 	checkStart(t, rt)
 	checkMove(t, rt)
+	checkFarewell(t, rt)
 	loadLarge(t, rt)
 	all, err := rt.TorrentsContext(ctx)
 	if err != nil {
@@ -703,6 +707,84 @@ func checkMove(t *testing.T, rt *Rtorrent) {
 	}
 	if entries, err := os.ReadDir(in); err != nil || len(entries) != 0 {
 		t.Errorf("the folder everything was in holds %v, %v", entries, err)
+	}
+}
+
+// checkFarewell checks that trackers hear that torrents stopped when those are
+// removed while they run, many at once, and that rTorrent survives it.
+func checkFarewell(t *testing.T, rt *Rtorrent) {
+	t.Helper()
+	ctx := context.Background()
+	var mu sync.Mutex
+	events := make(map[string][]string) // by info-hash
+	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		query := request.URL.Query()
+		hash := strings.ToUpper(hex.EncodeToString([]byte(query.Get("info_hash"))))
+		mu.Lock()
+		events[hash] = append(events[hash], query.Get("event"))
+		mu.Unlock()
+		w.Write(bencode(map[string]any{"interval": 1800, "peers": ""}))
+	}))
+	defer tracker.Close()
+	heard := func(event string, torrents []*Torrent) (count int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, torrent := range torrents {
+			if slices.Contains(events[torrent.Hash], event) {
+				count++
+			}
+		}
+		return count
+	}
+	wait := func(what string, done func() bool) {
+		t.Helper()
+		for range 100 {
+			if done() {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("waited in vain for %s; the tracker heard %v", what, events)
+	}
+
+	dir := t.TempDir()
+	torrents := make([]*Torrent, 30)
+	asks := make([]methodCall, len(torrents))
+	for i := range torrents {
+		data, hash := testTorrent(map[string]any{"name": fmt.Sprintf("farewell %d", i), "length": 1000}, tracker.URL+"/announce")
+		if err := rt.DownloadRawContext(ctx, data, &DotTorrentWithOptions{Dir: dir}); err != nil {
+			t.Fatal(err)
+		}
+		torrents[i], asks[i] = &Torrent{Hash: hash}, trackersOf(hash)
+	}
+	// rTorrent tells a tracker that a torrent stops once it has heard from it.
+	wait("the tracker's answers", func() bool {
+		answers, err := rt.multicall(ctx, asks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, answer := range answers {
+			if rows := answer.rows(); len(rows) != 1 || len(rows[0]) != 5 {
+				return false
+			} else if answered, err := rows[0][2].uint64Value(); err != nil || answered == 0 {
+				return false
+			}
+		}
+		return true
+	})
+	if count := heard("started", torrents); count != len(torrents) {
+		t.Errorf("the tracker heard that %d of %d torrents started", count, len(torrents))
+	}
+	start := time.Now()
+	if err := rt.DeleteMetadataContext(ctx, torrents...); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("removing %d running torrents took %v; the tracker had heard of %d by then", len(torrents), time.Since(start).Round(time.Millisecond), heard("stopped", torrents))
+	wait("the tracker to hear that all stopped", func() bool { return heard("stopped", torrents) == len(torrents) })
+	if hashes, err := rt.HashesContext(ctx); err != nil || slices.ContainsFunc(torrents, func(torrent *Torrent) bool { return slices.Contains(hashes, torrent.Hash) }) {
+		t.Errorf("after they were removed: %v, %v", hashes, err)
 	}
 }
 

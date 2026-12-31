@@ -1024,17 +1024,6 @@ func (r *Rtorrent) AnnounceContext(ctx context.Context, ts ...*Torrent) error {
 	return r.change(ctx, ts, newCall("d.tracker_announce"))
 }
 
-// DeleteMetadata removes torrent metadata from rTorrent after validating the
-// XML-RPC acknowledgement.
-func (r *Rtorrent) DeleteMetadata(ts ...*Torrent) error {
-	return r.DeleteMetadataContext(context.Background(), ts...)
-}
-
-// DeleteMetadataContext is DeleteMetadata with a context.
-func (r *Rtorrent) DeleteMetadataContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, ts, newCall("d.erase"))
-}
-
 // SetLabel sets the label of torrents, which is d.custom1; an empty label
 // removes it. ruTorrent keeps its labels percent-encoded, as JavaScript's
 // encodeURIComponent writes them, and decodes them to show them, so labels

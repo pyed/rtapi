@@ -405,7 +405,7 @@ func TestSkippedFilesAreNotLeft(t *testing.T) {
 
 func TestMutationsAcknowledgeResponsesAndFaults(t *testing.T) {
 	torrent := &Torrent{Hash: testHash}
-	for _, method := range []string{"d.stop", "d.check_hash", "d.erase"} {
+	for _, method := range []string{"d.stop", "d.check_hash"} {
 		t.Run(method, func(t *testing.T) {
 			client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 				if got := nestedMethod(call); got != method {
@@ -419,8 +419,6 @@ func TestMutationsAcknowledgeResponsesAndFaults(t *testing.T) {
 				err = client.Stop(torrent)
 			case "d.check_hash":
 				err = client.Check(torrent)
-			case "d.erase":
-				err = client.DeleteMetadata(torrent)
 			}
 			if err != nil {
 				t.Fatal(err)

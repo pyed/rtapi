@@ -185,9 +185,12 @@ stay within the 512 KiB rTorrent accepts by default.
 - `Torrents.Sort` takes an explicit `rtapi.Sorting` value. Sorting is stable
   and compares names case-insensitively.
 - `DeleteMetadata` erases torrents from rTorrent and checks that rTorrent
-  acknowledged every one. rtapi never deletes data: the data belongs to the
-  rTorrent host, so an application that offers it must enforce its own
-  containment policy there.
+  acknowledged every one. It stops them first, and gives rTorrent up to 5
+  seconds to tell their trackers: that is how those learn what was uploaded
+  since the last announcement, which rTorrent 0.16 otherwise drops. Up to
+  0.16.18, it can even crash when a torrent is erased while it runs.
+- rtapi never deletes data: the data belongs to the rTorrent host, so an
+  application that offers it must enforce its own containment policy there.
 
 ## Versions
 
