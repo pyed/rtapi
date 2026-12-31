@@ -6,7 +6,10 @@ the library used by [rtelegram](https://github.com/pyed/rtelegram).
 ## Requirements
 
 - Go 1.26 or newer.
-- rTorrent built with XML-RPC support.
+- rTorrent built with XML-RPC support. rtapi is tested with 0.9.8, 0.16.12, and
+  the newest. Of 0.16, run 0.16.19 or newer: up to 0.16.12 it can freeze when a
+  tracker answers, until it is restarted, and up to 0.16.18 crash when a torrent
+  is erased while it runs.
 - A local SCGI endpoint such as a protected Unix socket or
   `scgi_port = 127.0.0.1:5000`.
 
@@ -198,8 +201,7 @@ stay within the 512 KiB rTorrent accepts by default.
 - `DeleteMetadata` erases torrents from rTorrent and checks that rTorrent
   acknowledged every one. It stops them first, and gives rTorrent up to 5
   seconds to tell their trackers: that is how those learn what was uploaded
-  since the last announcement, which rTorrent 0.16 otherwise drops. Up to
-  0.16.18, it can even crash when a torrent is erased while it runs.
+  since the last announcement, which rTorrent 0.16 otherwise drops.
 - rtapi never deletes data: the data belongs to the rTorrent host, so an
   application that offers it must enforce its own containment policy there.
 
