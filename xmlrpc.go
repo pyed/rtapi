@@ -32,6 +32,37 @@ func decodeFast(data []byte) (*xmlrpcMethodResponse, bool) {
 	return &resp, true
 }
 
+// decodeFastRows decodes a methodResponse element whose result is an array of
+// arrays, as a torrent list is, and returns what parse makes of each inner
+// array. It accepts what decodeFast does, and reports false on anything else,
+// perhaps after some calls of parse, for the caller to decode the response
+// whole. The rows it decodes share their memory, so that megabytes of list
+// leave little behind but what parse returns: a row is valid only during the
+// call.
+func decodeFastRows[T any](data []byte, parse func(row []xmlrpcValue) (T, error)) (rows []T, ok bool, err error) {
+	p := &fastParser{data: data}
+	if !p.startTags("methodResponse", "params", "param", "value", "array", "data") {
+		return nil, false, nil
+	}
+	rows = []T{}
+	for {
+		p.skipSpace()
+		if p.endTag("data") {
+			break
+		}
+		p.ints, p.strings, p.arrays, p.values = p.ints[:0], p.strings[:0], p.arrays[:0], p.values[:0]
+		if !p.startTags("value", "array", "data") || !p.elements() || !p.endTags("array", "value") {
+			return nil, false, nil
+		}
+		row, err := parse(p.values)
+		if err != nil {
+			return nil, true, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, p.endTags("array", "value", "param", "params", "methodResponse"), nil
+}
+
 type fastParser struct {
 	data  []byte
 	pos   int
@@ -235,20 +266,8 @@ func (p *fastParser) array(a *xmlrpcArray) bool {
 		// Elements collect on p.values, above those of the arrays that contain
 		// this one, and move into a slice of their own once all are read.
 		base := len(p.values)
-		for {
-			p.skipSpace()
-			if p.endTag("data") {
-				break
-			}
-			name, empty, ok := p.startTag()
-			if !ok || name != "value" {
-				return false
-			}
-			var v xmlrpcValue
-			if !empty && !p.value(&v) {
-				return false
-			}
-			p.values = append(p.values, v)
+		if !p.elements() {
+			return false
 		}
 		if n := len(p.values) - base; n > 0 {
 			a.Values = make([]xmlrpcValue, n)
@@ -258,6 +277,25 @@ func (p *fastParser) array(a *xmlrpcArray) bool {
 	}
 	p.skipSpace()
 	return p.endTag("array")
+}
+
+// elements reads the values and end tag of a data element onto p.values.
+func (p *fastParser) elements() bool {
+	for {
+		p.skipSpace()
+		if p.endTag("data") {
+			return true
+		}
+		name, empty, ok := p.startTag()
+		if !ok || name != "value" {
+			return false
+		}
+		var v xmlrpcValue
+		if !empty && !p.value(&v) {
+			return false
+		}
+		p.values = append(p.values, v)
+	}
 }
 
 // members reads the members and end tag of a struct element.
@@ -373,6 +411,28 @@ func (p *fastParser) endTag(name string) bool {
 	return true
 }
 
+// startTags reads the start tags of nested elements, outermost first.
+func (p *fastParser) startTags(names ...string) bool {
+	for _, want := range names {
+		p.skipSpace()
+		if name, empty, ok := p.startTag(); !ok || empty || name != want {
+			return false
+		}
+	}
+	return true
+}
+
+// endTags reads the end tags of nested elements, innermost first.
+func (p *fastParser) endTags(names ...string) bool {
+	for _, name := range names {
+		p.skipSpace()
+		if !p.endTag(name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *fastParser) skipSpace() {
 	for p.pos < len(p.data) {
 		switch p.data[p.pos] {
@@ -401,6 +461,10 @@ func (p *fastParser) scanText() (raw []byte, decode, ok bool) {
 	start := p.pos
 	for i := start; i < len(d); {
 		c := d[i]
+		if plainText[c] {
+			i++
+			continue
+		}
 		switch {
 		case c == '<':
 			p.pos = i
@@ -419,14 +483,22 @@ func (p *fastParser) scanText() (raw []byte, decode, ok bool) {
 				return nil, false, false
 			}
 			i += size
-		case c < 0x20 && c != '\t' && c != '\n':
+		default: // a control character
 			return nil, false, false
-		default:
-			i++
 		}
 	}
 	return nil, false, false
 }
+
+// plainText marks the bytes that are character data whatever is around them,
+// which is nearly all of a response.
+var plainText = func() (plain [256]bool) {
+	for c := byte(' '); c < utf8.RuneSelf; c++ {
+		plain[c] = c != '<' && c != '&' && c != ']'
+	}
+	plain['\t'], plain['\n'] = true, true
+	return plain
+}()
 
 func textString(raw []byte, decode bool) (string, bool) {
 	if !decode {

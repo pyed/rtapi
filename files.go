@@ -122,20 +122,13 @@ func (r *Rtorrent) SetFilePrioritiesContext(ctx context.Context, hash string, pr
 	}
 	slices.Sort(indexes)
 
-	calls := make([]xmlrpcValue, 0, len(indexes)+1)
+	calls := make([]methodCall, 0, len(indexes)+1)
 	for _, index := range indexes {
 		target := fmt.Sprintf("%s:f%d", hash, index)
-		calls = append(calls, newMethodCallValues("f.priority.set", newStringValue(target), newIntValue(int64(priorities[index]))))
+		calls = append(calls, methodCall{"f.priority.set", []xmlrpcValue{newStringValue(target), newIntValue(int64(priorities[index]))}})
 	}
-	calls = append(calls, newMethodCall("d.update_priorities", hash))
-	req, err := marshalMethodCall(xmlrpcMethodCall{
-		MethodName: "system.multicall",
-		Params:     []xmlrpcParam{{Value: newArrayValue(calls...)}},
-	})
-	if err != nil {
-		return err
-	}
-	if _, err := r.executeMulticall(ctx, req, len(calls)); err != nil {
+	calls = append(calls, newCall("d.update_priorities", hash))
+	if err := r.do(ctx, calls); err != nil {
 		return fmt.Errorf("rtapi: set file priorities: %w", err)
 	}
 	return nil

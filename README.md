@@ -49,7 +49,8 @@ func main() {
 }
 ```
 
-TCP addresses such as `127.0.0.1:5000` are also accepted, as are `http://` and
+TCP addresses such as `127.0.0.1:5000` are also accepted, with or without
+`scgi://` before them, as are `http://` and
 `https://` XML-RPC URLs for rTorrent behind a web server, such as
 `https://user:password@seedbox.example/RPC2`. Credentials in the URL are sent
 with HTTP basic authentication and kept out of error messages; requests use
@@ -73,9 +74,21 @@ a legitimately large library needs more. Transport errors, malformed responses,
 and XML-RPC faults are returned to the caller; `errors.As` can inspect an
 `*rtapi.XMLRPCFault`.
 
+Calls that change torrents, such as `Stop`, `SetLabel`, and `DeleteMetadata`,
+take any number of them, and try every one. When some fail, the error is a
+`*rtapi.BatchError`, whose `Failed` holds why rTorrent refused each torrent it
+refused, and whose `Unconfirmed` lists those it did not answer about because a
+request failed. Calls on thousands of torrents go out as several requests, to
+stay within the 512 KiB rTorrent accepts by default.
+
 ## API notes
 
-- Transfer fields (`Size`, `Completed`, and `UpTotal`) contain exact byte counts.
+- Transfer fields (`Size`, `Completed`, `Left`, `UpTotal`, and `DownTotal`)
+  contain exact byte counts.
+- `Left` is what is still to be downloaded, without the files that are set to
+  be skipped, and `ETA` how long that takes. `Partial` is set for a torrent
+  that has every file it was told to download while others are skipped;
+  rTorrent keeps calling such a torrent leeching.
 - `Path` (`d.base_path`) is empty until rTorrent opens a torrent. `Directory`
   and `MultiFile` are always reported: `Directory` is the data directory of a
   multi-file torrent, or the directory containing a single-file torrent's file.
@@ -88,16 +101,26 @@ and XML-RPC faults are returned to the caller; `errors.As` can inspect an
   refuse such values, and those with control characters or invalid UTF-8,
   with `ErrCommandArgument`. URL loads use rTorrent's verbose load commands,
   so rTorrent logs why a link failed to load.
-- `Torrents` makes two requests: one for every torrent's details and one, with
-  a call per torrent, for their trackers. For large libraries, `List` with
+- A `.torrent` file over some 380 KB is more than rTorrent accepts in a request
+  by default, and `DownloadRaw` fails with `ErrRequestTooLarge`.
+  `SetRequestLimit` raises the limit until rTorrent restarts. Before 0.10,
+  rTorrent takes at most 2 MiB, some 1.5 MB of `.torrent` file, whatever the
+  limit.
+- `Torrents` asks for every torrent's details, and then, with a call per
+  torrent, for their trackers. For large libraries, `List` with
   `ListOptions{}` skips the trackers, and `Trackers` fills them in later for
-  the torrents that need them. `Hashes` lists only info-hashes, the cheapest
+  the torrents that need them. `ListOptions{Brief: true}` also leaves out
+  paths, labels, and when torrents were added, for programs that list torrents
+  again and again to follow them; its lists are a third smaller. `Hashes`
+  lists only info-hashes, the cheapest
   way to see which torrents are loaded, and `Transfers` lists how much of each
   torrent's data has been uploaded and downloaded. Those counts leave out the
   protocol messages exchanged with peers, which rTorrent's global totals
   (`Stats`) include; a seeding library alone receives hundreds of megabytes
   of those a day.
-- `GetTorrent` requests only the one torrent rather than listing them all.
+- `GetTorrent` requests only the one torrent rather than listing them all, and
+  adds how many peers it is connected to (`Peers`), and how many of those have
+  all of it (`Seeds`).
 - Errors of calls on a torrent rTorrent does not have, such as one removed
   since it was listed, match `ErrNotFound` with `errors.Is`; timeouts and
   other faults do not.
@@ -110,6 +133,11 @@ and XML-RPC faults are returned to the caller; `errors.As` can inspect an
   orders torrents by the time they were loaded.
 - `Torrent.TrackerCount` is how many trackers a torrent lists. `Message` is
   what the last tracker to answer said, which need not be the first.
+  `Tracker` is the first tracker's address. Of an address that does not parse,
+  it keeps the scheme and host, so that one malformed tracker does not hide a
+  library.
+- `Announce` has torrents announce themselves to their trackers now rather than
+  when they are next due, as after a tracker was down.
 - `Torrent.Label` is `d.custom1`, where ruTorrent keeps its label, and
   `SetLabel` sets it. ruTorrent stores labels percent-encoded, as
   JavaScript's `encodeURIComponent` writes them, and decodes them to show
@@ -151,6 +179,13 @@ v1.4.0 refuses a load's `Dir` or `Label` that rTorrent would run as a command
 `Rtorrent.HTTPClient`, `Torrent.Added` with `ByAdded` sorting, and
 `Torrent.TrackerCount`. Socket paths count as sockets before the socket
 exists.
+
+v1.5.0 makes calls on more than 2,000 torrents work with rTorrent's default
+request limit, and lists with malformed tracker addresses. It adds
+`BatchError`, `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`,
+`ListOptions.Brief`, and `Torrent`'s `DownTotal`, `Left`, `Partial`, `Peers`,
+and `Seeds`. `ETA` no longer counts skipped files. Lists use less than half the
+memory. `scgi://` and `unix://` addresses work.
 
 Upgrading from v0:
 

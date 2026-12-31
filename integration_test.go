@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -147,6 +148,17 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if s.Age == 0 || s.Started != 0 {
 		t.Errorf("loaded stopped: Age = %d, Started = %d; want Age set and Started 0", s.Age, s.Started)
 	}
+	// Nothing is downloaded, and nothing is skipped, so all of it is left.
+	if s.Left != 1000 || s.Partial || s.DownTotal != 0 || m.Left != 30 || m.Partial {
+		t.Errorf("Left, Partial, DownTotal = %d, %v, %d and %d, %v", s.Left, s.Partial, s.DownTotal, m.Left, m.Partial)
+	}
+	brief, err := rt.ListContext(ctx, ListOptions{Brief: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := find(brief, singleHash); got.Name != singleName || got.Size != 1000 || got.Left != 1000 || got.Directory != "" {
+		t.Errorf("brief list gave %+v", got)
+	}
 	transfers, err := rt.TransfersContext(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +172,15 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if s.Tracker == nil || s.Tracker.Host != "tracker.invalid:6969" {
 		t.Errorf("tracker = %v", s.Tracker)
 	}
+	// Calls on thousands of torrents stay within rTorrent's request limit.
+	library := make(Torrents, 3000)
+	for i := range library {
+		library[i] = &Torrent{Hash: singleHash}
+	}
+	if err := rt.TrackersContext(ctx, library); err != nil || library[2999].Tracker == nil {
+		t.Errorf("trackers of 3,000 torrents: %v", err)
+	}
+	loadLarge(t, rt)
 	all, err := rt.TorrentsContext(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -239,7 +260,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if count, err := rt.ConnectionsContext(ctx); err != nil || count != (Connections{}) {
 		t.Errorf("Connections = %+v, %v", count, err)
 	}
-	for _, mutate := range []func(context.Context, ...*Torrent) error{rt.StopContext, rt.CheckContext} {
+	for _, mutate := range []func(context.Context, ...*Torrent) error{rt.AnnounceContext, rt.StopContext, rt.CheckContext} {
 		if err := mutate(ctx, s); err != nil {
 			t.Error(err)
 		}
@@ -250,6 +271,30 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	hashes, err := rt.HashesContext(ctx)
 	if err != nil || slices.Contains(hashes, singleHash) || slices.Contains(hashes, multiHash) {
 		t.Fatalf("after DeleteMetadata, hashes = %v, %v", hashes, err)
+	}
+}
+
+// loadLarge loads a .torrent file too large for xmlrpc-c's default request
+// limit, raising the limit once rTorrent refuses it, and removes it again.
+func loadLarge(t *testing.T, rt *Rtorrent) {
+	t.Helper()
+	const pieces = 30_000
+	info := map[string]any{"name": "large", "length": pieces * 16384, "piece length": 16384, "pieces": strings.Repeat("\x02", 20*pieces)}
+	sum := sha1.Sum(bencode(info))
+	data, hash := bencode(map[string]any{"info": info}), strings.ToUpper(hex.EncodeToString(sum[:]))
+	err := rt.DownloadRaw(data, &DotTorrentWithOptions{Stopped: true})
+	t.Logf("loading a %d-byte .torrent file: %v", len(data), err)
+	if errors.Is(err, ErrRequestTooLarge) {
+		if err = rt.SetRequestLimit(16 << 20); err == nil {
+			err = rt.DownloadRaw(data, &DotTorrentWithOptions{Stopped: true})
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitLoaded(t, rt, hash)
+	if err := rt.DeleteMetadata(&Torrent{Hash: hash}); err != nil {
+		t.Fatal(err)
 	}
 }
 

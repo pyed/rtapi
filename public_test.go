@@ -36,7 +36,14 @@ var _ interface {
 	GlobalLimitsContext(context.Context) (uint64, uint64, error)
 	SetGlobalLimitsContext(context.Context, uint64, uint64) error
 	FreeDiskSpaceContext(context.Context, string) (uint64, error)
+
+	Announce(...*rtapi.Torrent) error
+	AnnounceContext(context.Context, ...*rtapi.Torrent) error
+	SetRequestLimit(uint64) error
+	SetRequestLimitContext(context.Context, uint64) error
 } = (*rtapi.Rtorrent)(nil)
+
+var _ error = &rtapi.BatchError{Err: rtapi.ErrRequestTooLarge, Failed: map[string]error{}, Unconfirmed: []string{}}
 
 var _ func(context.Context, string) (*rtapi.Rtorrent, error) = rtapi.NewRtorrentContext
 

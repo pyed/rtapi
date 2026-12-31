@@ -14,35 +14,14 @@ func (r *Rtorrent) GlobalLimits() (down, up uint64, err error) {
 
 // GlobalLimitsContext is GlobalLimits with a context.
 func (r *Rtorrent) GlobalLimitsContext(ctx context.Context) (down, up uint64, err error) {
-	req, err := marshalMethodCall(xmlrpcMethodCall{
-		MethodName: "system.multicall",
-		Params: []xmlrpcParam{{Value: newArrayValue(
-			newMethodCall("throttle.global_down.max_rate", ""),
-			newMethodCall("throttle.global_up.max_rate", ""),
-		)}},
-	})
-	if err != nil {
-		return 0, 0, err
-	}
-	resp, err := r.executeMulticall(ctx, req, 2)
+	err = r.get(ctx, []methodCall{
+		newCall("throttle.global_down.max_rate", ""),
+		newCall("throttle.global_up.max_rate", ""),
+	}, &down, &up)
 	if err != nil {
 		return 0, 0, fmt.Errorf("rtapi: get global limits: %w", err)
 	}
-	values, err := resp.arrayParam()
-	if err != nil {
-		return 0, 0, err
-	}
-	limits := make([]uint64, 2)
-	for i, value := range values[:2] {
-		result, err := value.firstArrayValue()
-		if err == nil {
-			limits[i], err = result.uint64Value()
-		}
-		if err != nil {
-			return 0, 0, fmt.Errorf("rtapi: parse global limit: %w", err)
-		}
-	}
-	return limits[0], limits[1], nil
+	return down, up, nil
 }
 
 // SetGlobalLimits sets rTorrent's global download and upload rate limits, in
@@ -56,18 +35,33 @@ func (r *Rtorrent) SetGlobalLimitsContext(ctx context.Context, down, up uint64) 
 	if down > math.MaxInt64 || up > math.MaxInt64 {
 		return fmt.Errorf("rtapi: rate limit is too large")
 	}
-	req, err := marshalMethodCall(xmlrpcMethodCall{
-		MethodName: "system.multicall",
-		Params: []xmlrpcParam{{Value: newArrayValue(
-			newMethodCallValues("throttle.global_down.max_rate.set", newStringValue(""), newIntValue(int64(down))),
-			newMethodCallValues("throttle.global_up.max_rate.set", newStringValue(""), newIntValue(int64(up))),
-		)}},
+	err := r.do(ctx, []methodCall{
+		{"throttle.global_down.max_rate.set", []xmlrpcValue{newStringValue(""), newIntValue(int64(down))}},
+		{"throttle.global_up.max_rate.set", []xmlrpcValue{newStringValue(""), newIntValue(int64(up))}},
 	})
 	if err != nil {
-		return err
-	}
-	if _, err := r.executeMulticall(ctx, req, 2); err != nil {
 		return fmt.Errorf("rtapi: set global limits: %w", err)
+	}
+	return nil
+}
+
+// SetRequestLimit sets how large a request rTorrent accepts, in bytes, which
+// is 512 KiB for an rTorrent built with xmlrpc-c until it is raised. The data
+// of a .torrent file over some 380 KB, as DownloadRaw sends it, exceeds that,
+// and fails with ErrRequestTooLarge. The limit holds for every client, and
+// until rTorrent restarts. rTorrent refuses limits of 64 MiB or more, and
+// before 0.10 it drops requests over 2 MiB whatever the limit.
+func (r *Rtorrent) SetRequestLimit(limit uint64) error {
+	return r.SetRequestLimitContext(context.Background(), limit)
+}
+
+// SetRequestLimitContext is SetRequestLimit with a context.
+func (r *Rtorrent) SetRequestLimitContext(ctx context.Context, limit uint64) error {
+	if limit > math.MaxInt64 {
+		return fmt.Errorf("rtapi: request limit is too large")
+	}
+	if _, err := r.call(ctx, "network.xmlrpc.size_limit.set", newStringValue(""), newIntValue(int64(limit))); err != nil {
+		return fmt.Errorf("rtapi: set request limit: %w", err)
 	}
 	return nil
 }

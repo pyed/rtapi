@@ -3,6 +3,7 @@ package rtapi
 import (
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -79,6 +80,69 @@ func checkDecodeFast(t *testing.T, data string) (fast bool) {
 		t.Fatalf("decodeFast disagrees with encoding/xml on %q:\nfast: %s\nxml:  %s", data, g, w)
 	}
 	return true
+}
+
+// checkDecodeFastRows fails when decodeFastRows accepts data and reads other
+// rows from it than encoding/xml does.
+func checkDecodeFastRows(t *testing.T, data string) (fast bool) {
+	t.Helper()
+	got, ok, err := decodeFastRows([]byte(data), func(row []xmlrpcValue) (string, error) {
+		return canonical(xmlrpcValue{Array: &xmlrpcArray{Values: row}}), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		return false
+	}
+	var resp xmlrpcMethodResponse
+	if err := xml.Unmarshal([]byte(data), &resp); err != nil {
+		t.Fatalf("decodeFastRows accepted what encoding/xml rejects (%v):\n%q", err, data)
+	}
+	values, err := resp.arrayParam()
+	if err != nil || resp.Fault != nil {
+		t.Fatalf("decodeFastRows accepted %q, which is no array: %v", data, err)
+	}
+	want := make([]string, len(values))
+	for i, value := range values {
+		if value.Array == nil {
+			t.Fatalf("decodeFastRows accepted %q, whose value %d is no array", data, i)
+		}
+		want[i] = canonical(value)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("decodeFastRows disagrees with encoding/xml on %q:\nfast: %q\nxml:  %q", data, got, want)
+	}
+	return true
+}
+
+func TestDecodeFastRowsMatchesEncodingXML(t *testing.T) {
+	list := benchListResponse(50)
+	peers := strings.Repeat("<value><array><data><value><i8>1</i8></value></data></array></value>", 2*fastSlab)
+	for _, data := range []string{
+		list[strings.Index(list, "<methodResponse"):],
+		wrapParams("<array><data></data></array>"),
+		wrapParams("<array><data>" + "<value>" + result(stringValue("a")) + "</value> <value>" + result("b") + "</value></data></array>"),
+		// A row that outgrows the slabs, before and after small ones.
+		wrapParams("<array><data><value>" + result(intValue(7)) + "</value><value><array><data><value><array><data>" + peers +
+			"</data></array></value><value>last</value></data></array></value><value>" + result(intValue(8)) + "</value></data></array>"),
+	} {
+		if !checkDecodeFastRows(t, data) {
+			t.Errorf("decodeFastRows fell back for %.200q", data)
+		}
+	}
+	for _, seed := range decodeSeeds {
+		checkDecodeFastRows(t, seed)
+	}
+	for _, data := range []string{
+		wrapParams("<array><data><value>not a row</value></data></array>"),
+		wrapParams("<array><data><value>" + result("x") + "</value></data></array></value></param><param><value>"),
+		strings.TrimSuffix(wrapParams("<array><data><value>"+result("x")+"</value></data></array>"), "</methodResponse>"),
+	} {
+		if checkDecodeFastRows(t, data) {
+			t.Errorf("decodeFastRows accepted %q", data)
+		}
+	}
 }
 
 func wrapParams(value string) string {
@@ -219,7 +283,20 @@ func FuzzDecodeFast(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data string) {
 		checkDecodeFast(t, data)
+		checkDecodeFastRows(t, data)
 	})
+}
+
+// multicallOf is the system.multicall of calls, for encoding/xml to encode.
+func multicallOf(calls ...methodCall) xmlrpcMethodCall {
+	array := new(xmlrpcArray)
+	for _, call := range calls {
+		array.Values = append(array.Values, xmlrpcValue{Struct: &xmlrpcStruct{Members: []xmlrpcMember{
+			{Name: "methodName", Value: newStringValue(call.method)},
+			{Name: "params", Value: xmlrpcValue{Array: &xmlrpcArray{Values: call.params}}},
+		}}})
+	}
+	return xmlrpcMethodCall{MethodName: "system.multicall", Params: []xmlrpcParam{{Value: xmlrpcValue{Array: array}}}}
 }
 
 // TestMarshalMethodCallMatchesEncodingXML checks the hand-written request
@@ -234,13 +311,12 @@ func TestMarshalMethodCallMatchesEncodingXML(t *testing.T) {
 		{MethodName: "d.multicall2", Params: []xmlrpcParam{newStringParam(""), newStringParam("main"), newStringParam("d.name=")}},
 		{MethodName: "load.raw_start", Params: []xmlrpcParam{newStringParam(""), newBase64Param([]byte("d8:announce"))}},
 		{MethodName: awkward, Params: []xmlrpcParam{newStringParam(awkward), {Value: xmlrpcValue{Text: awkward}}}},
-		{MethodName: "system.multicall", Params: []xmlrpcParam{{Value: newArrayValue(
-			newMethodCall("t.url", testHash+":t0"),
-			newMethodCallValues("f.priority.set", newStringValue(testHash+":f0"), newIntValue(-2)),
-			newArrayValue(),
-			xmlrpcValue{Struct: &xmlrpcStruct{}},
-			xmlrpcValue{Int: number(1), I4: number(-4), Double: &double, Boolean: &yes, String: text("both"), Base64: text("x")},
-		)}}},
+		multicallOf(newCall("t.url", testHash+":t0")),
+		{MethodName: "x", Params: []xmlrpcParam{{Value: xmlrpcValue{Array: &xmlrpcArray{Values: []xmlrpcValue{
+			{Array: &xmlrpcArray{}},
+			{Struct: &xmlrpcStruct{}},
+			{Int: number(1), I4: number(-4), Double: &double, Boolean: &yes, String: text("both"), Base64: text("x")},
+		}}}}}},
 	}
 	for _, special := range []string{`"`, "'", "&", "<", ">", "\t", "\n", "\r", "\x01", "\x7f", "\x80", "\ufffe"} {
 		requests = append(requests, xmlrpcMethodCall{MethodName: "m" + special, Params: []xmlrpcParam{newStringParam("a" + special + "b")}})

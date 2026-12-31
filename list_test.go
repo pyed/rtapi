@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +24,11 @@ func TestListFetchesTrackersOnlyWhenAsked(t *testing.T) {
 		case "d.multicall2":
 			return arrayResponse(torrentRow("tracked", testHash), torrentRow("other", strings.Repeat("B", 40)))
 		case "system.multicall":
+			// The first tracker of each, which rTorrent calls t0.
+			want := []nestedCall{{"t.url", []string{testHash + ":t0"}}, {"t.url", []string{strings.Repeat("B", 40) + ":t0"}}}
+			if calls := nestedCalls(call); !reflect.DeepEqual(calls, want) {
+				t.Errorf("asked for trackers with %+v", calls)
+			}
 			return arrayResponse(result(stringValue("udp://tracker.invalid:80")), result(stringValue("")))
 		}
 		t.Errorf("unexpected method %q", call.MethodName)
@@ -204,25 +211,16 @@ func TestReadResponseSizesBufferFromStatedLength(t *testing.T) {
 // their own fields too.
 func TestListReadsEachTimeFromItsField(t *testing.T) {
 	times := map[string]string{
-		"d.load_date=":          intValue(12),
-		"d.timestamp.finished=": intValue(1700000005),
-		"d.timestamp.started=":  intValue(1690000005),
-		"d.is_private=":         intValue(1),
-		"d.tracker_size=":       intValue(3),
+		"d.load_date":          intValue(12),
+		"d.timestamp.finished": intValue(1700000005),
+		"d.timestamp.started":  intValue(1690000005),
+		"d.is_private":         intValue(1),
+		"d.tracker_size":       intValue(3),
 	}
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		values := torrentValues("timed", testHash)
-		var row strings.Builder
-		row.WriteString("<array><data>")
-		for i, param := range call.Params[2:] {
-			value := values[i]
-			if timed, ok := times[*param.Value.String]; ok {
-				value = timed
-			}
-			row.WriteString("<value>" + value + "</value>")
-		}
-		row.WriteString("</data></array>")
-		return arrayResponse(row.String())
+		maps.Copy(values, times)
+		return arrayResponse(rowOf(values, requestedGetters(call)))
 	})
 	torrents, err := client.List(ListOptions{})
 	if err != nil {
@@ -286,8 +284,62 @@ func TestTransfersReadEachTotalFromItsField(t *testing.T) {
 	short := testClient(t, func(string, xmlrpcMethodCall) string {
 		return arrayResponse("<array><data><value>" + stringValue(testHash) + "</value></data></array>")
 	})
-	if _, err := short.Transfers(); err == nil || !strings.Contains(err.Error(), "expected 3 fields") {
+	if _, err := short.Transfers(); err == nil || !strings.Contains(err.Error(), "expected 3 torrent fields, got 1") {
 		t.Fatalf("a short row gave %v", err)
+	}
+}
+
+// A brief list asks for less, and reads what it does ask for as a full one.
+func TestBriefListsLeaveOutWhatFollowingTorrentsDoesNotNeed(t *testing.T) {
+	values := torrentValues("brief", testHash)
+	values["d.down.rate"], values["d.up.rate"], values["d.up.total"], values["d.down.total"] = intValue(1), intValue(2), intValue(3), intValue(4)
+	values["d.message"], values["d.custom1"] = stringValue("Tracker: [x]"), stringValue("label")
+	var asked []string
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		asked = requestedGetters(call)
+		return arrayResponse(rowOf(values, asked))
+	})
+	full, err := client.List(ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	everything := len(asked)
+	brief, err := client.List(ListOptions{Brief: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, getter := range []string{"d.base_path", "d.directory", "d.is_multi_file", "d.custom1", "d.load_date", "d.timestamp.started"} {
+		if slices.Contains(asked, getter) {
+			t.Errorf("a brief list asked for %s", getter)
+		}
+	}
+	if len(asked) != everything-6 {
+		t.Errorf("a brief list asked for %d fields, and a full one for %d", len(asked), everything)
+	}
+	want := *full[0]
+	want.Path, want.Directory, want.MultiFile, want.Label, want.Age, want.Started = "", "", false, "", 0, 0
+	if *brief[0] != want {
+		t.Errorf("brief torrent = %+v\nwant %+v", *brief[0], want)
+	}
+	if want.Name != "brief" || want.UpTotal != 3 || want.DownTotal != 4 || want.Finished == 0 || full[0].Label != "label" || full[0].Started == 0 {
+		t.Errorf("full torrent = %+v", *full[0])
+	}
+}
+
+// A response the fast decoder gives up on partway is decoded whole, without
+// its first rows counting twice.
+func TestListsFallBackPartwayWithoutRepeatingRows(t *testing.T) {
+	odd := strings.Replace(result(stringValue(strings.Repeat("B", 40))), "<string>", `<string kind="odd">`, 1)
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		return arrayResponse(result(stringValue(testHash)), odd)
+	})
+	hashes, err := client.Hashes()
+	if err != nil || !slices.Equal(hashes, []string{testHash, strings.Repeat("B", 40)}) {
+		t.Fatalf("Hashes = %v, %v", hashes, err)
+	}
+	empty := testClient(t, func(string, xmlrpcMethodCall) string { return response("<array><data/></array>") })
+	if hashes, err := empty.Hashes(); err != nil || len(hashes) != 0 {
+		t.Fatalf("Hashes of an empty rTorrent = %v, %v", hashes, err)
 	}
 }
 
@@ -302,14 +354,14 @@ func TestConnectionsCountIncomingAndOutgoingPeers(t *testing.T) {
 		}
 		return "<array><data><value><array><data>" + peers.String() + "</data></array></value></data></array>"
 	}
-	rows := []string{row(1, 0, 1), row(), row(0)}
+	rows := []string{row(1, 0, 1), row(), row(1)}
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		if fields := call.Params[2:]; len(fields) != 1 || *fields[0].Value.String != "p.multicall=,p.is_incoming=" {
 			t.Errorf("asked for %d fields, the first %q", len(fields), *fields[0].Value.String)
 		}
 		return arrayResponse(rows...)
 	})
-	if count, err := client.Connections(); err != nil || count != (Connections{Incoming: 2, Outgoing: 2}) {
+	if count, err := client.Connections(); err != nil || count != (Connections{Incoming: 3, Outgoing: 1}) {
 		t.Fatalf("Connections = %+v, %v", count, err)
 	}
 	rows = []string{"<array><data><value>" + intValue(1) + "</value></data></array>"}

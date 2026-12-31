@@ -71,6 +71,14 @@ func TestSetFilePrioritiesTargetsFilesAndApplies(t *testing.T) {
 	if err := client.SetFilePriorities("", map[int]FilePriority{0: FileSkip}); err == nil {
 		t.Error("empty hash accepted")
 	}
+
+	// One file that rTorrent does not have fails the call.
+	refusing := testClient(t, func(string, xmlrpcMethodCall) string {
+		return arrayResponse(result(intValue(0)), fault(-501, "Could not find file."), result(intValue(0)))
+	})
+	if err := refusing.SetFilePriorities(testHash, map[int]FilePriority{0: FileSkip, 9: FileSkip}); err == nil || !strings.Contains(err.Error(), "Could not find file.") {
+		t.Errorf("a refused priority = %v", err)
+	}
 }
 
 func TestGlobalLimits(t *testing.T) {
@@ -95,6 +103,16 @@ func TestGlobalLimits(t *testing.T) {
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("set calls = %+v", calls)
+	}
+
+	refusing := testClient(t, func(string, xmlrpcMethodCall) string {
+		return arrayResponse(result(intValue(0)), fault(-503, "Rate out of range."))
+	})
+	if err := refusing.SetGlobalLimits(1, 1); err == nil || !strings.Contains(err.Error(), "Rate out of range.") {
+		t.Errorf("a refused limit = %v", err)
+	}
+	if _, _, err := refusing.GlobalLimits(); err == nil || !strings.Contains(err.Error(), "Rate out of range.") {
+		t.Errorf("limits rTorrent would not tell = %v", err)
 	}
 }
 

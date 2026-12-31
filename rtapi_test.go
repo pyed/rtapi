@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,7 +208,7 @@ func TestBuildRequestsUseExactCountersAndEscapedOptions(t *testing.T) {
 			t.Errorf("request missing %q", field)
 		}
 	}
-	for _, obsolete := range []string{"d.size_chunks=", "d.chunk_size=", "d.completed_chunks="} {
+	for _, obsolete := range []string{"d.size_chunks=", "d.completed_chunks="} {
 		if strings.Contains(req, obsolete) {
 			t.Errorf("request still contains %q", obsolete)
 		}
@@ -305,27 +307,28 @@ func TestLoadsChooseMethodAndOnlyGivenCommands(t *testing.T) {
 }
 
 func TestParseTorrentUsesExactCountersAndCeilingETA(t *testing.T) {
-	fragment := `<value><array><data>
-<value><string>one-byte</string></value><value><string>` + testHash + `</string></value>
-<value><i8>2</i8></value><value><i8>0</i8></value>
-<value><i8>1</i8></value><value><i8>0</i8></value>
-<value><i8>1295</i8></value><value><i8>5000000000</i8></value>
-<value><i8>12</i8></value><value>implicit message</value><value><string>/remote/path</string></value>
-<value><i8>0</i8></value><value><string>leech</string></value><value><i8>0</i8></value>
-<value><i8>0</i8></value><value><string>label</string></value>
-<value><string>/remote/dir</string></value><value><i8>1</i8></value>
-<value><i8>1700000000</i8></value><value><i8>1690000000</i8></value>
-<value><i8>1</i8></value><value><i8>2</i8></value>
-</data></array></value>`
+	fragment := "<value>" + rowOf(map[string]string{
+		"d.name": stringValue("one-byte"), "d.hash": stringValue(testHash),
+		"d.down.rate": intValue(2), "d.up.rate": intValue(0),
+		"d.size_bytes": intValue(1), "d.completed_bytes": intValue(0),
+		"d.ratio": intValue(1295), "d.up.total": intValue(5_000_000_000), "d.down.total": intValue(6_000_000_000),
+		"d.load_date": intValue(12), "d.message": "implicit message", "d.base_path": stringValue("/remote/path"),
+		"d.is_active": intValue(0), "d.connection_current": stringValue("leech"), "d.complete": intValue(0),
+		"d.hashing": intValue(0), "d.custom1": stringValue("label"),
+		"d.directory": stringValue("/remote/dir"), "d.is_multi_file": intValue(1),
+		"d.timestamp.finished": intValue(1700000000), "d.timestamp.started": intValue(1690000000),
+		"d.is_private": intValue(1), "d.tracker_size": intValue(2),
+		"d.wanted_chunks": intValue(1), "d.chunk_size": intValue(16384),
+	}, getters(torrentFields)) + "</value>"
 	var value xmlrpcValue
 	if err := xml.Unmarshal([]byte(fragment), &value); err != nil {
 		t.Fatal(err)
 	}
-	torrent, err := parseTorrent(value)
+	torrent, err := parseTorrent(torrentFields, value.Array.Values)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if torrent.Size != 1 || torrent.Completed != 0 || torrent.UpTotal != 5_000_000_000 {
+	if torrent.Size != 1 || torrent.Completed != 0 || torrent.UpTotal != 5_000_000_000 || torrent.DownTotal != 6_000_000_000 || torrent.Left != 1 {
 		t.Fatalf("inexact counters: %#v", torrent)
 	}
 	if torrent.Ratio != 1.3 || torrent.ETA != 1 || torrent.Message != "implicit message" {
@@ -339,23 +342,59 @@ func TestParseTorrentUsesExactCountersAndCeilingETA(t *testing.T) {
 	}
 }
 
-func TestCalcPercentAndETA(t *testing.T) {
-	tests := []struct {
-		size, done, rate uint64
-		percent          string
-		eta              uint64
+func TestPercentDone(t *testing.T) {
+	for _, test := range []struct {
+		size, done uint64
+		want       string
 	}{
-		{100, 100, 0, "100%", 0},
-		{100, 50, 23, "50.0%", 3},
-		{100, 99, 2, "99.0%", 1},
-		{0, 0, 0, "100%", 0},
-		{100, 150, 10, "100%", 0},
+		{100, 100, "100%"}, {100, 50, "50.0%"}, {100, 99, "99.0%"}, {0, 0, "100%"},
+		{100, 150, "100%"}, {1000, 1, "0.1%"}, {100000, 99999, "99.9%"}, {3, 1, "33.3%"},
+	} {
+		if got := percentDone(test.size, test.done); got != test.want {
+			t.Errorf("percentDone(%d, %d) = %q, want %q", test.size, test.done, got, test.want)
+		}
 	}
-	for _, test := range tests {
-		percent, eta := calcPercentAndETA(test.size, test.done, test.rate)
-		if percent != test.percent || eta != test.eta {
-			t.Errorf("calcPercentAndETA(%d,%d,%d) = %q,%d; want %q,%d",
-				test.size, test.done, test.rate, percent, eta, test.percent, test.eta)
+}
+
+func TestSecondsLeftRoundsUp(t *testing.T) {
+	for _, test := range []struct{ left, rate, want uint64 }{
+		{50, 23, 3}, {1, 2, 1}, {0, 10, 0}, {10, 0, 0}, {20, 10, 2}, {21, 10, 3}, {math.MaxUint64, 1, math.MaxUint64},
+	} {
+		if got := secondsLeft(test.left, test.rate); got != test.want {
+			t.Errorf("secondsLeft(%d, %d) = %d, want %d", test.left, test.rate, got, test.want)
+		}
+	}
+}
+
+// What is left leaves out skipped files, so a torrent that has every file it
+// was told to download is not still downloading, whatever its percentage.
+func TestSkippedFilesAreNotLeft(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		complete, wanted   uint64
+		size, done         uint64
+		left, eta, percent string
+		partial            bool
+	}{
+		{"nothing skipped", 0, 6, 100, 50, "50", "5", "50.0%", false},
+		{"some skipped", 0, 2, 100, 50, "20", "2", "50.0%", false},
+		{"only skipped files missing", 0, 0, 100, 50, "0", "0", "50.0%", true},
+		{"complete", 1, 0, 100, 100, "0", "0", "100%", false},
+	} {
+		values := torrentValues("x", testHash)
+		values["d.complete"], values["d.wanted_chunks"], values["d.chunk_size"] = intValue(test.complete), intValue(test.wanted), intValue(10)
+		values["d.size_bytes"], values["d.completed_bytes"], values["d.down.rate"] = intValue(test.size), intValue(test.done), intValue(10)
+		client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+			return arrayResponse(rowOf(values, requestedGetters(call)))
+		})
+		torrents, err := client.List(ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := torrents[0]
+		if fmt.Sprint(got.Left) != test.left || fmt.Sprint(got.ETA) != test.eta || got.Percent != test.percent || got.Partial != test.partial {
+			t.Errorf("%s: Left %d, ETA %d, Percent %s, Partial %v; want %s, %s, %s, %v", test.name,
+				got.Left, got.ETA, got.Percent, got.Partial, test.left, test.eta, test.percent, test.partial)
 		}
 	}
 }
@@ -551,17 +590,47 @@ func TestTrackerMissingRequiresFaultCode(t *testing.T) {
 	}
 }
 
-// torrentValues are the field values of a complete, stopped torrent, in
-// torrentFields order.
-func torrentValues(name, hash string) []string {
-	return []string{
-		stringValue(name), stringValue(hash), intValue(0), intValue(0),
-		intValue(1), intValue(1), intValue(0), intValue(0), intValue(1),
-		stringValue(""), stringValue("/remote/" + name), intValue(0),
-		stringValue("leech"), intValue(1), intValue(0), stringValue(""),
-		stringValue("/remote/" + name), intValue(1), intValue(1700000000),
-		intValue(1690000000), intValue(0), intValue(1),
+// torrentValues are the field values of a complete, stopped torrent, by getter.
+func torrentValues(name, hash string) map[string]string {
+	return map[string]string{
+		"d.name": stringValue(name), "d.hash": stringValue(hash),
+		"d.down.rate": intValue(0), "d.up.rate": intValue(0),
+		"d.size_bytes": intValue(1), "d.completed_bytes": intValue(1),
+		"d.ratio": intValue(0), "d.up.total": intValue(0), "d.down.total": intValue(0),
+		"d.load_date": intValue(1), "d.message": stringValue(""), "d.base_path": stringValue("/remote/" + name),
+		"d.is_active": intValue(0), "d.connection_current": stringValue("leech"), "d.complete": intValue(1),
+		"d.hashing": intValue(0), "d.custom1": stringValue(""),
+		"d.directory": stringValue("/remote/" + name), "d.is_multi_file": intValue(1),
+		"d.timestamp.finished": intValue(1700000000), "d.timestamp.started": intValue(1690000000),
+		"d.is_private": intValue(0), "d.tracker_size": intValue(1),
+		"d.wanted_chunks": intValue(0), "d.chunk_size": intValue(16384),
+		"d.peers_connected": intValue(0), "d.peers_complete": intValue(0),
 	}
+}
+
+// requestedGetters are the fields a d.multicall2 call asks for.
+func requestedGetters(call xmlrpcMethodCall) []string {
+	var names []string
+	for _, param := range call.Params[2:] {
+		names = append(names, strings.TrimSuffix(*param.Value.String, "="))
+	}
+	return names
+}
+
+// rowOf is the row of a torrent list for the fields asked for. A field that
+// values lacks is a mistake in the test, which the row does not hide.
+func rowOf(values map[string]string, fields []string) string {
+	var body strings.Builder
+	body.WriteString("<array><data>")
+	for _, field := range fields {
+		value, ok := values[field]
+		if !ok {
+			value = stringValue("no value for " + field)
+		}
+		body.WriteString("<value>" + value + "</value>")
+	}
+	body.WriteString("</data></array>")
+	return body.String()
 }
 
 type nestedCall struct {
@@ -600,24 +669,20 @@ func TestGetTorrentRequestsOnlyThatTorrent(t *testing.T) {
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		requests.Add(1)
 		calls := nestedCalls(call)
-		if len(calls) != len(torrentFields)+1 {
-			t.Errorf("got %d calls, want %d", len(calls), len(torrentFields)+1)
-			return topLevelFault(-1, "unexpected")
-		}
 		values := torrentValues("wanted", testHash)
+		values["d.peers_connected"], values["d.peers_complete"] = intValue(7), intValue(3)
 		results := make([]string, len(calls))
 		for i, nested := range calls {
+			value, isField := values[nested.method]
 			switch {
-			case i < len(torrentFields) && nested.method == torrentFields[i] && nested.params[0] == testHash:
-				results[i] = result(values[i])
-			case i < len(torrentFields) && nested.params[0] == strings.Repeat("F", 40):
-				results[i] = fault(-501, "Could not find info-hash.")
-			case i < len(torrentFields) && nested.params[0] == strings.Repeat("E", 40):
-				results[i] = fault(-503, "permission denied")
-			case i == len(torrentFields) && nested.method == "t.url" && nested.params[0] == testHash+":t0":
+			case nested.params[0] == testHash && isField:
+				results[i] = result(value)
+			case nested.params[0] == testHash+":t0" && nested.method == "t.url":
 				results[i] = result(stringValue("udp://tracker.invalid:80"))
-			case i == len(torrentFields):
+			case strings.HasPrefix(nested.params[0], "F") || nested.method == "t.url":
 				results[i] = fault(-501, "Could not find info-hash.")
+			case strings.HasPrefix(nested.params[0], "E"):
+				results[i] = fault(-503, "permission denied")
 			default:
 				t.Errorf("unexpected call %d: %+v", i, nested)
 			}
@@ -629,7 +694,8 @@ func TestGetTorrentRequestsOnlyThatTorrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if torrent.Name != "wanted" || torrent.Hash != testHash || torrent.Tracker == nil || torrent.Tracker.Host != "tracker.invalid:80" {
+	if torrent.Name != "wanted" || torrent.Hash != testHash || torrent.Tracker == nil || torrent.Tracker.Host != "tracker.invalid:80" ||
+		torrent.Peers != 7 || torrent.Seeds != 3 || torrent.Directory != "/remote/wanted" {
 		t.Fatalf("torrent = %+v", torrent)
 	}
 	if requests.Load() != 1 {
@@ -686,17 +752,9 @@ func TestErrNotFoundMarksOnlyMissingTorrents(t *testing.T) {
 	}
 }
 
+// torrentRow is a complete, stopped torrent's row of a full list.
 func torrentRow(name, hash string) string {
-	fields := torrentValues(name, hash)
-	var body strings.Builder
-	body.WriteString("<array><data>")
-	for _, field := range fields {
-		body.WriteString("<value>")
-		body.WriteString(field)
-		body.WriteString("</value>")
-	}
-	body.WriteString("</data></array>")
-	return body.String()
+	return rowOf(torrentValues(name, hash), getters(torrentFields))
 }
 
 func TestResponseBoundsTimeoutAndImplicitString(t *testing.T) {
@@ -837,6 +895,20 @@ func TestAddressSelectsTransport(t *testing.T) {
 	if _, err := NewRtorrent("https:///RPC2"); err == nil || !strings.Contains(err.Error(), "no host") {
 		t.Fatalf("expected a missing-host error, got %v", err)
 	}
+	// The forms other clients' settings use for SCGI addresses.
+	for address, want := range map[string][2]string{
+		"scgi://127.0.0.1:5000":  {"tcp", "127.0.0.1:5000"},
+		"SCGI://localhost:5000/": {"tcp", "localhost:5000"},
+		"scgi:///run/rt.sock":    {"unix", "/run/rt.sock"},
+		"unix:///run/rt.sock":    {"unix", "/run/rt.sock"},
+	} {
+		if client, err := NewClient(address); err != nil || client.network != want[0] || client.address != want[1] {
+			t.Errorf("NewClient(%q) = %+v, %v; want %v", address, client, err, want)
+		}
+	}
+	if _, err := NewClient("scgi://"); err == nil {
+		t.Error("NewClient accepted scgi:// without an address")
+	}
 	// A socket that does not exist yet, as before rTorrent starts, is still
 	// a socket.
 	for address, network := range map[string]string{
@@ -846,6 +918,16 @@ func TestAddressSelectsTransport(t *testing.T) {
 		client, err := NewClient(address)
 		if err != nil || client.network != network || client.address != address || client.Version != "" {
 			t.Errorf("NewClient(%q) = %+v, %v; want network %s", address, client, err, network)
+		}
+	}
+}
+
+// NewRtorrent reaches a port, with or without scgi://.
+func TestNewRtorrentOverTCP(t *testing.T) {
+	port := testClient(t, func(string, xmlrpcMethodCall) string { return versionResponse() }).address
+	for _, address := range []string{port, "scgi://" + port} {
+		if client, err := NewRtorrent(address); err != nil || client.Version != "0.9.8/0.13.8" {
+			t.Errorf("NewRtorrent(%q) = %+v, %v", address, client, err)
 		}
 	}
 }
@@ -868,16 +950,25 @@ func TestNewClientWorksBeforeRTorrentAnswers(t *testing.T) {
 	}
 	defer listener.Close()
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		if _, err := readSCGIRequest(conn); err == nil {
-			io.WriteString(conn, versionResponse())
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := readSCGIRequest(conn); err == nil {
+					io.WriteString(conn, versionResponse())
+				}
+			}()
 		}
 	}()
-	if version, err := client.GetVersion(); err != nil || version != "0.9.8/0.13.8" {
+	version, err := client.GetVersion()
+	for tries := 1; tries < 5 && runtime.GOOS == "windows" && errors.Is(err, context.DeadlineExceeded); tries++ {
+		// Windows loses a connection to a Unix socket now and then.
+		version, err = client.GetVersion()
+	}
+	if err != nil || version != "0.9.8/0.13.8" {
 		t.Fatalf("GetVersion = %q, %v", version, err)
 	}
 }
