@@ -717,11 +717,13 @@ func checkFarewell(t *testing.T, rt *Rtorrent) {
 	ctx := context.Background()
 	var mu sync.Mutex
 	events := make(map[string][]string) // by info-hash
+	paths := make(map[string]string)    // where it last heard of each
 	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		query := request.URL.Query()
 		hash := strings.ToUpper(hex.EncodeToString([]byte(query.Get("info_hash"))))
 		mu.Lock()
 		events[hash] = append(events[hash], query.Get("event"))
+		paths[hash] = request.URL.Path
 		mu.Unlock()
 		w.Write(bencode(map[string]any{"interval": 1800, "peers": ""}))
 	}))
@@ -790,7 +792,48 @@ func checkFarewell(t *testing.T, rt *Rtorrent) {
 	wait("the tracker to hear of the torrent that moved", func() bool { return slices.Equal(moved(), []string{"started", "stopped", "started"}) })
 	wait("the tracker's answer to that", answered)
 
+	// The tracker gives its user another passkey.
 	start := time.Now()
+	replace := func(address string) string { return strings.Replace(address, "/announce", "/s3cret/announce", 1) }
+	if err := rt.ReplaceTrackersContext(ctx, replace, torrents...); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("changing the tracker of %d running torrents took %v", len(torrents), time.Since(start).Round(time.Millisecond))
+	if all, err := rt.AllTrackersContext(ctx); err != nil || len(all[torrents[0].Hash]) != 2 {
+		t.Errorf("AllTrackers = %v, %v", all[torrents[0].Hash], err)
+	}
+	for _, torrent := range torrents {
+		trackers, err := rt.GetTrackersContext(ctx, torrent.Hash)
+		if err != nil || len(trackers) != 2 || slices.ContainsFunc(trackers, func(tracker Tracker) bool { return tracker.Enabled != strings.Contains(tracker.Address, "s3cret") }) {
+			t.Errorf("the trackers are %+v, %v", trackers, err)
+		}
+		file, err := rt.MetainfoContext(ctx, torrent.Hash)
+		if want := append([]byte("d8:announce"), bencode(tracker.URL+"/s3cret/announce")...); err != nil || !bytes.HasPrefix(file, want) {
+			t.Errorf("the .torrent file is %q, %v", file, err)
+		}
+	}
+	checkMetainfo(t, rt, torrents[0].Hash)
+	if err := rt.AnnounceContext(ctx, torrents...); err != nil {
+		t.Fatal(err)
+	}
+	wait("the tracker to hear of all at its new address", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return !slices.ContainsFunc(torrents, func(torrent *Torrent) bool { return paths[torrent.Hash] != "/s3cret/announce" })
+	})
+	wait("the new tracker's answers", func() bool {
+		return !slices.ContainsFunc(torrents, func(torrent *Torrent) bool {
+			now, err := rt.GetTorrentContext(ctx, torrent.Hash)
+			return err != nil || now.MainTracker == nil || now.MainTracker.Answers == 0 || now.TrackerCount != 1 || !strings.Contains(now.Tracker.Path, "s3cret")
+		})
+	})
+	if now, err := rt.GetTorrentContext(ctx, torrents[0].Hash); err != nil {
+		t.Error(err)
+	} else if main, seconds := now.MainTracker, uint64(time.Now().Unix()); main.Busy || main.Failures != 0 || main.Answered+60 < seconds || main.Answered > seconds+60 || main.Next < main.Answered+600 {
+		t.Errorf("at %d, its tracker is %+v", seconds, main)
+	}
+
+	start = time.Now()
 	if err := rt.DeleteMetadataContext(ctx, torrents...); err != nil {
 		t.Fatal(err)
 	}
@@ -895,6 +938,7 @@ func TestIntegrationAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, hash := testTorrent(map[string]any{"name": "rtapi restart probe", "length": 1000}, "http://tracker.invalid:6969/announce")
+	replace := func(address string) string { return strings.Replace(address, "tracker.invalid", "moved.invalid", 1) }
 	switch phase {
 	case "before":
 		if err := rt.DownloadRawContext(ctx, data, &DotTorrentWithOptions{Stopped: true}); err != nil {
@@ -909,6 +953,9 @@ func TestIntegrationAcrossRestart(t *testing.T) {
 		if _, err := rt.call(ctx, "d.save_full_session", newStringValue(hash)); err != nil {
 			t.Fatal(err)
 		}
+		if err := rt.ReplaceTrackersContext(ctx, replace, &Torrent{Hash: hash}); err != nil {
+			t.Fatal(err)
+		}
 	case "after":
 		torrent, err := rt.GetTorrentContext(ctx, hash)
 		if err != nil {
@@ -917,6 +964,10 @@ func TestIntegrationAcrossRestart(t *testing.T) {
 		t.Cleanup(func() { rt.DeleteMetadata(torrent) })
 		if torrent.Started == 0 || torrent.Age <= torrent.Started {
 			t.Fatalf("after the restart, Started = %d and Age = %d; want Started kept and Age later", torrent.Started, torrent.Age)
+		}
+		// Now the new address is in the torrent, and the old one is gone.
+		if trackers, err := rt.GetTrackersContext(ctx, hash); err != nil || len(trackers) != 1 || !trackers[0].Enabled || trackers[0].Address != "http://moved.invalid:6969/announce" {
+			t.Fatalf("after the restart, its trackers are %+v, %v", trackers, err)
 		}
 	default:
 		t.Fatalf("RTAPI_TEST_RESTART = %q; want before or after", phase)

@@ -361,10 +361,11 @@ func TestListAsksOnlyForItsFields(t *testing.T) {
 // of each method.
 type trackersFake struct {
 	n        int
-	trackers func(i int) []string
+	trackers func(i int) []Tracker
 	refuse   string
 	mu       sync.Mutex
 	requests map[string]int
+	asked    string // what of each torrent it was asked for
 }
 
 func (f *trackersFake) answer(t *testing.T, call xmlrpcMethodCall) string {
@@ -378,38 +379,33 @@ func (f *trackersFake) answer(t *testing.T, call xmlrpcMethodCall) string {
 	if call.MethodName == "system.multicall" {
 		index := make(map[string]int, f.n)
 		for i := range f.n {
-			index[benchHash(i)+":t0"] = i
+			index[benchHash(i)] = i
 		}
 		for _, nested := range nestedCalls(call) {
-			i, known := index[nested.params[0]]
-			if nested.method != "t.url" || !known {
+			hash, first := strings.CutSuffix(nested.params[0], ":t0")
+			i, known := index[hash]
+			f.asked = nested.method + " " + strings.Join(nested.params[1:], " ")
+			trackers := f.trackers(i)
+			switch {
+			case !known || first != (nested.method == "t.url"):
 				t.Errorf("unexpected call %+v", nested)
-			}
-			if trackers := f.trackers(i); len(trackers) > 0 {
-				rows = append(rows, result(stringValue(trackers[0])))
-			} else {
+			case !first:
+				rows = append(rows, result(tableOf(nested.params[2:], trackers...)))
+			case len(trackers) > 0:
+				rows = append(rows, result(stringValue(trackers[0].Address)))
+			default:
 				rows = append(rows, fault(-501, "Invalid index."))
 			}
 		}
 		return arrayResponse(rows...)
 	}
 	asked := requestedGetters(call)
-	if strings.Join(asked, " ") != "d.hash t.multicall=,t.url" {
-		t.Errorf("asked for %q", asked)
-	}
-	if f.refuse != "" {
+	if f.asked = strings.Join(asked, " "); f.refuse != "" {
 		return f.refuse
 	}
+	nested, _ := strings.CutPrefix(asked[1], "t.multicall=,")
 	for i := range f.n {
-		var trackers []string
-		for _, tracker := range f.trackers(i) {
-			trackers = append(trackers, result(stringValue(tracker)))
-		}
-		var list strings.Builder
-		for _, tracker := range trackers {
-			list.WriteString("<value>" + tracker + "</value>")
-		}
-		rows = append(rows, "<array><data><value>"+stringValue(benchHash(i))+"</value><value><array><data>"+list.String()+"</data></array></value></data></array>")
+		rows = append(rows, arrayValue(stringValue(benchHash(i)), tableOf(strings.Split(nested, ","), f.trackers(i)...)))
 	}
 	return arrayResponse(rows...)
 }
@@ -418,12 +414,18 @@ func (f *trackersFake) answer(t *testing.T, call xmlrpcMethodCall) string {
 // when torrents have many each, with a call for each torrent. Whichever way,
 // they are the same.
 func TestTrackersOfManyTorrentsComeInOneList(t *testing.T) {
-	const loaded = 1200
-	one := func(i int) []string {
+	const (
+		loaded = 1200
+		list   = "d.hash t.multicall=,t.url=,t.is_enabled"
+		one    = "t.multicall  t.url= t.is_enabled="
+	)
+	trackers := func(i int) []Tracker {
 		if i == 7 {
 			return nil // a torrent without trackers
 		}
-		return []string{"https://" + strconv.Itoa(i) + ".invalid/announce", "udp://second.invalid"}
+		// Of every third torrent, the first is disabled.
+		return []Tracker{{Address: "https://" + strconv.Itoa(i) + ".invalid/announce", Enabled: i%3 != 0},
+			{Address: "udp://second.invalid", Enabled: true}, {Address: "udp://third.invalid", Enabled: true}}
 	}
 	for _, test := range []struct {
 		name string
@@ -432,16 +434,21 @@ func TestTrackersOfManyTorrentsComeInOneList(t *testing.T) {
 		// refuse answers a request for the trackers of every torrent instead.
 		refuse string
 		want   string
+		asks   string // at last, of each torrent
 	}{
-		{"few", listedTrackers - 1, 2, "", "map[system.multicall:1]"},
-		{"many", listedTrackers, 2, "", "map[d.multicall2:1]"},
-		{"all", loaded, 0, "", "map[d.multicall2:1]"},
-		{"many trackers", listedTrackers, manyTrackers, "", "map[system.multicall:1]"},
-		{"refused", listedTrackers, 2, topLevelFault(-503, "no"), "map[d.multicall2:1 system.multicall:1]"},
-		{"too long", listedTrackers, 2, response(stringValue(strings.Repeat("x", 1<<20))), "map[d.multicall2:1 system.multicall:1]"},
+		{"few", listedTrackers - 1, 2, "", "map[system.multicall:1]", one},
+		{"many", listedTrackers, 2, "", "map[d.multicall2:1]", list},
+		{"all", loaded, 0, "", "map[d.multicall2:1]", list},
+		// Whether they are enabled only matters when there are several.
+		{"one each", listedTrackers, 1, "", "map[d.multicall2:1]", "d.hash t.multicall=,t.url"},
+		{"one each of a few", 3, 1, "", "map[system.multicall:1]", "t.url "},
+		{"many trackers", listedTrackers, manyTrackers, "", "map[system.multicall:1]", "t.url "},
+		{"almost many trackers", listedTrackers, manyTrackers - 1, "", "map[d.multicall2:1]", list},
+		{"refused", listedTrackers, 2, topLevelFault(-503, "no"), "map[d.multicall2:1 system.multicall:1]", one},
+		{"too long", listedTrackers, 2, response(stringValue(strings.Repeat("x", 1<<20))), "map[d.multicall2:1 system.multicall:1]", one},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fake := &trackersFake{n: loaded, trackers: one, refuse: test.refuse}
+			fake := &trackersFake{n: loaded, trackers: trackers, refuse: test.refuse}
 			client := testClient(t, func(_ string, call xmlrpcMethodCall) string { return fake.answer(t, call) })
 			client.MaxResponseSize = 1 << 20
 			torrents := make(Torrents, test.ask)
@@ -453,8 +460,17 @@ func TestTrackersOfManyTorrentsComeInOneList(t *testing.T) {
 			}
 			for i, torrent := range torrents {
 				n := test.ask - 1 - i
-				if want := strconv.Itoa(n) + ".invalid"; n != 7 && (torrent.Tracker == nil || torrent.Tracker.Host != want) {
-					t.Fatalf("torrent %d has tracker %v, want %s", n, torrent.Tracker, want)
+				want, count := strconv.Itoa(n)+".invalid", test.each
+				if strings.Contains(test.asks, "t.is_enabled") {
+					if count = 3; n%3 == 0 {
+						want, count = "second.invalid", 2
+					}
+					if n == 7 {
+						count = 0
+					}
+				}
+				if n != 7 && (torrent.Tracker == nil || torrent.Tracker.Host != want) || torrent.TrackerCount != count {
+					t.Fatalf("torrent %d has tracker %v, one of %d, want %s, one of %d", n, torrent.Tracker, torrent.TrackerCount, want, count)
 				}
 				if n == 7 && torrent.Tracker != nil {
 					t.Errorf("a torrent without trackers got %v", torrent.Tracker)
@@ -462,6 +478,9 @@ func TestTrackersOfManyTorrentsComeInOneList(t *testing.T) {
 			}
 			if got := fmt.Sprint(fake.requests); got != test.want {
 				t.Errorf("requests = %s, want %s", got, test.want)
+			}
+			if fake.asked != test.asks {
+				t.Errorf("it asked for %q, want %q", fake.asked, test.asks)
 			}
 		})
 	}
@@ -535,10 +554,10 @@ func testGetTorrents(t *testing.T, words missingFault) {
 				results = append(results, fault(words.code, words.torrent))
 			case nested.method == broken:
 				results = append(results, fault(-503, "broken"))
-			case nested.method == "t.url" && hash == trackerless:
-				results = append(results, fault(words.code, words.tracker))
-			case nested.method == "t.url":
-				results = append(results, result(stringValue("https://"+hash[:4]+".invalid/")))
+			case nested.method == "t.multicall" && hash == trackerless:
+				results = append(results, result(arrayValue()))
+			case nested.method == "t.multicall":
+				results = append(results, result(tableOf(nested.params[2:], Tracker{Address: "https://" + hash[:4] + ".invalid/"})))
 			default:
 				results = append(results, result(values[nested.method]))
 			}

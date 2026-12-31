@@ -687,9 +687,10 @@ func TestGetTorrentRequestsOnlyThatTorrent(t *testing.T) {
 			switch {
 			case nested.params[0] == testHash && isField:
 				results[i] = result(value)
-			case nested.params[0] == testHash+":t0" && nested.method == "t.url":
-				results[i] = result(stringValue("udp://tracker.invalid:80"))
-			case strings.HasPrefix(nested.params[0], "F") || nested.method == "t.url":
+			case nested.params[0] == testHash && nested.method == "t.multicall":
+				results[i] = result(tableOf(nested.params[2:], Tracker{Address: "http://off.invalid", Answers: 2},
+					Tracker{Address: "udp://tracker.invalid:80", Enabled: true, Answers: 5}, Tracker{Address: "http://last.invalid", Enabled: true}))
+			case strings.HasPrefix(nested.params[0], "F"):
 				results[i] = fault(-501, "Could not find info-hash.")
 			case strings.HasPrefix(nested.params[0], "E"):
 				results[i] = fault(-503, "permission denied")
@@ -705,6 +706,7 @@ func TestGetTorrentRequestsOnlyThatTorrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if torrent.Name != "wanted" || torrent.Hash != testHash || torrent.Tracker == nil || torrent.Tracker.Host != "tracker.invalid:80" ||
+		torrent.TrackerCount != 2 || torrent.MainTracker == nil || torrent.MainTracker.Answers != 5 ||
 		torrent.Peers != 7 || torrent.Seeds != 3 || torrent.Directory != "/remote/wanted" {
 		t.Fatalf("torrent = %+v", torrent)
 	}

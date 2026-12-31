@@ -431,8 +431,8 @@ func TestTrackerErrorsAreNotAboutAddresses(t *testing.T) {
 	}
 	var log multicallLog
 	client := log.client(t, func(_ int, call nestedCall) string {
-		if call.method == "t.url" {
-			return result(stringValue("http://odd.example:x/s3cret"))
+		if call.method == "t.multicall" {
+			return result(tableOf(call.params[2:], Tracker{Address: "http://odd.example:x/s3cret"}))
 		}
 		return result(torrentValues("odd", testHash)[call.method])
 	})

@@ -38,6 +38,10 @@ type host struct {
 	// after the torrent stopped.
 	told func()
 
+	// onLook, when set, is called before a torrent's list of trackers is read,
+	// and can change it.
+	onLook func(*hosted)
+
 	mu       sync.Mutex
 	torrents map[string]*hosted
 	// changes are the calls that change something, with the torrent's name.
@@ -54,6 +58,7 @@ type hosted struct {
 	saved                         string // the directory after a crash
 	// trackers are its tracker, like knowsItRuns, each time it is asked about.
 	trackers []string
+	list     []Tracker // its trackers, when asked for their addresses
 }
 
 func newHost(t *testing.T) (*host, *Rtorrent) {
@@ -177,6 +182,15 @@ func (h *host) nested(call nestedCall) string {
 		return result(arrayValue(rowOf(map[string]string{"f.path": stringValue(torrent.name), "f.size_bytes": intValue(1),
 			"f.size_chunks": intValue(1), "f.completed_chunks": intValue(1), "f.priority": intValue(1)}, fileFields)))
 	}
+	if call.method == "t.multicall" && call.params[2] == "t.url=" {
+		if h.onLook != nil {
+			h.onLook(torrent)
+		}
+		return result(tableOf(call.params[2:], torrent.list...))
+	}
+	if answer, ok := h.changeTracker(torrent, call); ok {
+		return answer
+	}
 	if call.method == "t.multicall" {
 		if len(torrent.trackers) == 0 {
 			return result(trackerTable())
@@ -225,7 +239,6 @@ func (h *host) read(torrent *hosted, hash, getter string) (string, bool) {
 	values["d.is_multi_file"] = number[torrent.multi]
 	values["d.is_active"] = number[torrent.active]
 	values["d.hashing"] = number[torrent.checking]
-	values["t.url"] = stringValue("http://tracker.invalid/announce")
 	value, ok := values[getter]
 	return value, ok
 }
@@ -250,7 +263,7 @@ func (h *host) command(torrent *hosted, text string) (bool, error) {
 		if name == "d.start" {
 			torrent.active, torrent.state = true, true
 		}
-	case "d.save_full_session":
+	case "d.save_resume":
 		torrent.saved = torrent.directory
 	case "d.directory_base.set":
 		if torrent.open {
@@ -284,11 +297,15 @@ func (h *host) run(words []string) (string, bool) {
 	program.Env = os.Environ()
 	if runtime.GOOS == "windows" {
 		// A command line would not reach this shell as it is.
-		program = exec.Command("sh", "-c", `set -- "$RUN_1" "$RUN_2" "$RUN_3" "$RUN_4"; eval "$RUN_SCRIPT"`)
+		set := "set --"
 		program.Env = append(os.Environ(), "RUN_SCRIPT="+words[2])
 		for i, argument := range words[4:] {
+			set += fmt.Sprintf(` "$RUN_%d"`, i+1)
 			program.Env = append(program.Env, fmt.Sprintf("RUN_%d=%s", i+1, argument))
 		}
+		env := program.Env
+		program = exec.Command("sh", "-c", set+`; eval "$RUN_SCRIPT"`)
+		program.Env = env
 	}
 	if h.tools != "" {
 		program.Env = append(program.Env, "PATH="+h.tools+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -416,7 +433,7 @@ func TestMoveData(t *testing.T) {
 	if want := h.root + "/films/new"; torrent.directory != want || torrent.saved != want || !torrent.active || torrent.path != want+"/"+odd {
 		t.Errorf("the torrent is %+v", torrent)
 	}
-	want := []string{"d.stop", "d.stop", "d.close", "d.directory_base.set", "d.start", "d.save_full_session"}
+	want := []string{"d.stop", "d.stop", "d.close", "d.directory_base.set", "d.start", "d.save_resume"}
 	for i := range want {
 		want[i] += " " + odd
 	}
@@ -694,7 +711,7 @@ func TestMoveDataTellsTrackersFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"the tracker's state is " + knowsItRuns, "d.stop a.mkv", "the tracker's state is " + knowsItRuns, "the tracker's state is " + beingTold,
-		"the tracker's state is " + knowsItStops, "d.stop a.mkv", "d.close a.mkv", "d.directory_base.set a.mkv", "d.start a.mkv", "d.save_full_session a.mkv"}
+		"the tracker's state is " + knowsItStops, "d.stop a.mkv", "d.close a.mkv", "d.directory_base.set a.mkv", "d.start a.mkv", "d.save_resume a.mkv"}
 	if !slices.Equal(h.changes, want) || h.files() != "in/ out/a.mkv=a.mkv" {
 		t.Errorf("with %s, it made the calls\n%s\nwant\n%s", h.files(), strings.Join(h.changes, "\n"), strings.Join(want, "\n"))
 	}

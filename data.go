@@ -242,8 +242,9 @@ func moveCalls(torrents Torrents, from, to string) ([]methodCall, error) {
 			ends = append(ends, newCall("d.open", torrent.Hash), newCall("d.close", torrent.Hash))
 		}
 		// rTorrent saves its torrents every so often. After a crash before
-		// that, it would look for the data where it was.
-		ends = append(ends, newCall("d.save_full_session", torrent.Hash))
+		// that, it would look for the data where it was. d.save_full_session
+		// would also undo what ReplaceTrackers does.
+		ends = append(ends, newCall("d.save_resume", torrent.Hash))
 	}
 	return append(append(append(calls, moves...), undos...), ends...), nil
 }
@@ -338,18 +339,14 @@ func (r *Rtorrent) metainfo(ctx context.Context, hash string) ([]byte, error) {
 	if raw, err := hex.DecodeString(hash); err != nil || len(raw) != sha1.Size {
 		return nil, fmt.Errorf("%q is not an info-hash", hash)
 	}
-	value, err := r.call(ctx, "session.path", newStringValue(""))
-	if err != nil {
-		return nil, err
-	}
-	session, err := value.stringValue()
+	session, err := r.sessionPath(ctx)
 	switch {
 	case err != nil:
 		return nil, err
 	case session == "":
 		return nil, errors.New("rTorrent has no session directory")
 	}
-	value, err = r.shell(ctx, "execute.capture_nothrow", readFile, path.Join(session, strings.ToUpper(hash)+".torrent"))
+	value, err := r.shell(ctx, "execute.capture_nothrow", readFile, path.Join(session, strings.ToUpper(hash)+".torrent"))
 	if err != nil {
 		return nil, err
 	}
@@ -366,4 +363,14 @@ func (r *Rtorrent) metainfo(ctx context.Context, hash string) ([]byte, error) {
 		err = errors.New("it is empty")
 	}
 	return data, err
+}
+
+// sessionPath is where rTorrent keeps its torrents when it is not running, or ""
+// when it does not.
+func (r *Rtorrent) sessionPath(ctx context.Context) (string, error) {
+	value, err := r.call(ctx, "session.path", newStringValue(""))
+	if err != nil {
+		return "", err
+	}
+	return value.stringValue()
 }

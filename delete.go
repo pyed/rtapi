@@ -93,10 +93,8 @@ func (r *Rtorrent) waitTold(ctx context.Context, telling []string) {
 	ctx, cancel := context.WithTimeout(ctx, toldWait)
 	defer cancel()
 	for pause := toldPause; len(telling) > 0; pause *= 2 {
-		select {
-		case <-ctx.Done():
+		if !sleep(ctx, pause) {
 			return
-		case <-time.After(pause):
 		}
 		calls := make([]methodCall, len(telling))
 		for i, hash := range telling {
@@ -113,6 +111,16 @@ func (r *Rtorrent) waitTold(ctx context.Context, telling []string) {
 			}
 		}
 		telling = untold
+	}
+}
+
+// sleep waits, and reports whether ctx lasted that long.
+func sleep(ctx context.Context, pause time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(pause):
+		return true
 	}
 }
 

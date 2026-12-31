@@ -160,9 +160,17 @@ stay within the 512 KiB rTorrent accepts by default.
   holds what rTorrent has no command for, such as the hashes of the pieces.
 - `Torrent.TrackerCount` is how many trackers a torrent lists. `Message` is
   what the last tracker to answer said, which need not be the first.
-  `Tracker` is the first tracker's address. Of an address that does not parse,
-  it keeps the scheme and host, so that one malformed tracker does not hide a
-  library.
+  `Tracker` is the address of the first tracker that is enabled. Of an address
+  that does not parse, it keeps the scheme and host, so that one malformed
+  tracker does not hide a library. `GetTorrent` also says how that tracker
+  answers (`MainTracker`), `GetTrackers` does for all trackers of a torrent, and
+  `AllTrackers` lists the addresses of every torrent's.
+- `ReplaceTrackers` gives trackers other addresses, as when one moved to another
+  domain, or gave its user another passkey. rTorrent has no command for that, so
+  it adds the new address, disables the old one, and changes the `.torrent` files
+  in rTorrent's session directory, where the new one would otherwise be missing
+  after rTorrent has restarted twice. Until it restarts, the old address is
+  listed, disabled, and `d.save_full_session` would write it back.
 - `Announce` has torrents announce themselves to their trackers now rather than
   when they are next due, as after a tracker was down.
 - `Torrent.Label` is `d.custom1`, where ruTorrent keeps its label, and
@@ -222,10 +230,11 @@ closed, or that failed to start before, and torrents rTorrent stopped for an
 error are in the state `Error`. `Files` knows that a finished torrent's files
 are complete before rTorrent has opened it. It adds `BatchError`, `HTTPError`,
 `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`, `MakeDirectory`,
-`MoveData`, `Metainfo`, `ListOptions.Fields` and `ListOptions.Where`, `Count`,
-`GetTorrents`, `Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
-`DownTotal`, `Left`, `Partial`, `Peers`, and `Seeds`. `ETA` no longer counts
-skipped files. Lists use less than half the memory, and the trackers of a large
+`MoveData`, `Metainfo`, `GetTrackers`, `AllTrackers`, and `ReplaceTrackers`,
+`ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
+`Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
+`DownTotal`, `Left`, `MainTracker`, `Partial`, `Peers`, and `Seeds`. `ETA` no
+longer counts skipped files, and `Tracker` skips trackers that are disabled. Lists use less than half the memory, and the trackers of a large
 library come in one request that takes rTorrent a fraction of the time.
 `scgi://` and `unix://` addresses work.
 

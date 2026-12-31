@@ -65,6 +65,8 @@ type Torrent struct {
 	// saying so, as when it cannot make its folder: it then stays Stopped.
 	Active  bool
 	Message string
+	// Tracker is the first of its trackers that is enabled, or else the first,
+	// or nil when it has none.
 	Tracker *url.URL
 	Path    string // d.base_path; empty until rTorrent opens the torrent
 	Label   string // d.custom1, where ruTorrent keeps its label, percent-encoded
@@ -78,8 +80,9 @@ type Torrent struct {
 	// Private is set for a torrent from a private tracker, which finds its
 	// peers only through its trackers.
 	Private bool
-	// TrackerCount is how many trackers the torrent lists. Message holds what
-	// the last of them to answer said, which need not be the first.
+	// TrackerCount is how many trackers the torrent lists, or, once Trackers
+	// or GetTorrent looked at them, how many of those are enabled. Message
+	// holds what the last of them to answer said, which need not be the first.
 	TrackerCount int
 	// Left is how many bytes are still to be downloaded: those missing from
 	// the files that are not set to be skipped.
@@ -91,6 +94,9 @@ type Torrent struct {
 	// Peers is how many peers the torrent is connected to, and Seeds how many
 	// of those have all of it. Only GetTorrent and GetTorrents set them.
 	Peers, Seeds int
+	// MainTracker is how the tracker that Tracker is the address of answers.
+	// Only GetTorrent and GetTorrents set it, for a torrent that has one.
+	MainTracker *Tracker
 }
 
 // Added is when the torrent was added, as near as rTorrent says, in Unix

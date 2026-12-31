@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -491,7 +490,7 @@ func (r *Rtorrent) GetTorrentsContext(ctx context.Context, hashes ...string) (To
 		for _, field := range cardFields {
 			calls = append(calls, newCall(field.getter, hash))
 		}
-		calls = append(calls, newCall("t.url", hash+":t0"))
+		calls = append(calls, trackersCall(hash, len(trackerFields)))
 	}
 	if len(calls) == 0 {
 		return nil, nil
@@ -514,8 +513,8 @@ func (r *Rtorrent) GetTorrentsContext(ctx context.Context, hashes ...string) (To
 	return torrents, nil
 }
 
-// parseCard reads a torrent from the answers to its cardFields and t.url. The
-// error matches ErrNotFound when rTorrent does not have the torrent.
+// parseCard reads a torrent from the answers to its cardFields and trackersCall.
+// The error matches ErrNotFound when rTorrent does not have the torrent.
 func parseCard(answers []answer) (*Torrent, error) {
 	values := make([]xmlrpcValue, len(cardFields))
 	for i, field := range cardFields {
@@ -531,149 +530,12 @@ func parseCard(answers []answer) (*Torrent, error) {
 	if err != nil {
 		return nil, err
 	}
-	if torrent.Tracker, err = parseTracker(answers[len(cardFields)]); err != nil {
-		return nil, fmt.Errorf("rtapi: get tracker: %w", err)
+	trackers, err := readTrackers(answers[len(cardFields)])
+	if err != nil {
+		return nil, fmt.Errorf("rtapi: get trackers: %w", err)
 	}
+	torrent.MainTracker = torrent.goesBy(trackers)
 	return torrent, nil
-}
-
-// Trackers sets the Tracker of each of ts, for torrents listed without them.
-func (r *Rtorrent) Trackers(ts Torrents) error {
-	return r.TrackersContext(context.Background(), ts)
-}
-
-// TrackersContext is Trackers with a context.
-func (r *Rtorrent) TrackersContext(ctx context.Context, ts Torrents) error {
-	if _, err := torrentHashes(ts); err != nil {
-		return err
-	}
-	return r.getTrackers(ctx, ts)
-}
-
-const (
-	// listedTrackers is how many torrents' trackers are asked for in one go,
-	// with those of every other torrent. rTorrent takes 4 to 8 times as long
-	// over a call for each torrent, but a call for each of a few is quicker.
-	listedTrackers = 500
-	// manyTrackers is how many trackers a torrent has on average for that not
-	// to pay: only the first is wanted, and the list has them all.
-	manyTrackers = 10
-)
-
-// getTrackers sets the Tracker of each of ts.
-func (r *Rtorrent) getTrackers(ctx context.Context, ts Torrents) error {
-	count := 0
-	for _, torrent := range ts {
-		count += torrent.TrackerCount // 0 when it was not asked for
-	}
-	if len(ts) >= listedTrackers && count < manyTrackers*len(ts) {
-		err := r.listTrackers(ctx, ts)
-		if err == nil || !errors.As(err, new(*XMLRPCFault)) && !errors.Is(err, errTooLong) {
-			return err
-		}
-	}
-	keys := make([]string, len(ts))
-	for i := range ts {
-		keys[i] = ts[i].Hash + ":t0"
-	}
-	answers, err := r.multicall(ctx, callEach("t.url", keys))
-	if err != nil {
-		return fmt.Errorf("rtapi: get trackers: %w", err)
-	}
-	for i, answer := range answers {
-		if ts[i].Tracker, err = parseTracker(answer); err != nil {
-			return fmt.Errorf("rtapi: get tracker %d: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// listTrackers sets the Tracker of each of ts from a list of every torrent's.
-func (r *Rtorrent) listTrackers(ctx context.Context, ts Torrents) error {
-	trackers := make(map[string]string, len(ts))
-	// Nested in the list, t.multicall lists each torrent's trackers.
-	_, err := listRows(ctx, r, Condition{}, []string{"d.hash", "t.multicall=,t.url"}, func(row []xmlrpcValue) (struct{}, error) {
-		hash, err := row[0].stringValue()
-		if err != nil {
-			return struct{}{}, fmt.Errorf("rtapi: parse torrent hash: %w", err)
-		}
-		list, err := row[1].arrayValues()
-		if err == nil && len(list) > 0 {
-			var first xmlrpcValue
-			if first, err = list[0].firstArrayValue(); err == nil {
-				trackers[hash], err = first.stringValue()
-			}
-		}
-		if err != nil {
-			return struct{}{}, fmt.Errorf("rtapi: parse trackers: %w", err)
-		}
-		return struct{}{}, nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, torrent := range ts {
-		torrent.Tracker = trackerURL(trackers[torrent.Hash])
-	}
-	return nil
-}
-
-// parseTracker reads the answer to t.url. Trackerless torrents, and torrents
-// removed since they were listed, answer with a missing-target fault, which is
-// reported as no tracker; every other fault is returned.
-func parseTracker(answer answer) (*url.URL, error) {
-	if answer.err != nil {
-		var fault *XMLRPCFault
-		if errors.As(answer.err, &fault) && isMissingTracker(fault) {
-			return nil, nil
-		}
-		return nil, answer.err
-	}
-	values, err := answer.value.arrayValues()
-	if err != nil || len(values) == 0 {
-		return nil, err
-	}
-	address, err := values[0].stringValue()
-	if err != nil {
-		return nil, err
-	}
-	return trackerURL(address), nil
-}
-
-// isMissingTracker reports rTorrent's faults for a tracker that is not there, in
-// the words of 0.9 or of later versions, or whose torrent is not.
-func isMissingTracker(fault *XMLRPCFault) bool {
-	return isMissingTarget(fault) || fault.says("invalid index") || fault.says("index not found")
-}
-
-// trackerURL parses a tracker's address, which torrents can carry malformed.
-// Of one that does not parse, it keeps what names the tracker, its scheme and
-// host, and it returns nil for one without either. It returns no error, which
-// would both hide the torrent and quote the passkey in the address.
-func trackerURL(address string) *url.URL {
-	if address == "" {
-		return nil
-	}
-	if parsed, err := url.Parse(address); err == nil {
-		return parsed
-	}
-	scheme, rest, ok := strings.Cut(address, "://")
-	if !ok {
-		return nil
-	}
-	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
-		rest = rest[:end]
-	}
-	host := strings.TrimSpace(rest[strings.LastIndex(rest, "@")+1:])
-	if parsed, err := url.Parse(strings.ToLower(scheme) + "://" + host); err == nil && parsed.Host != "" {
-		return parsed
-	}
-	// The port is what is wrong with it: keep the name before it.
-	host, _, _ = strings.Cut(host, ":")
-	if parsed, err := url.Parse(strings.ToLower(scheme) + "://" + host); err == nil && parsed.Host != "" {
-		return parsed
-	}
-	return nil
 }
 
 // Connections counts rTorrent's peer connections: those peers opened to it
