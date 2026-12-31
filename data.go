@@ -147,7 +147,7 @@ func (r *Rtorrent) moveData(ctx context.Context, base, folder string, ts []*Torr
 		return fmt.Errorf("%s is inside %s", folder, from)
 	}
 	possible := func() error {
-		why, err := r.shell(ctx, "execute.capture_nothrow", immovable, from, path.Clean(base), folder, to)
+		why, err := r.shell(ctx, "execute.capture_nothrow", immovable, from, base, folder, to)
 		if err != nil {
 			return err
 		}
@@ -168,16 +168,23 @@ func (r *Rtorrent) moveData(ctx context.Context, base, folder string, ts []*Torr
 	if err != nil {
 		return err
 	}
-	for _, answer := range answers[2*len(torrents) : 3*len(torrents)] {
+	var refused Torrents
+	for i, answer := range answers[2*len(torrents) : 3*len(torrents)] {
 		if answer.err != nil {
-			// The shell says more than rTorrent does, which says that it failed.
-			if err := possible(); err != nil {
-				return err
-			}
-			return fmt.Errorf("from %s to %s: %w", from, to, answer.err)
+			refused, err = append(refused, torrents[i]), answer.err
 		}
 	}
-	return nil
+	switch len(refused) {
+	case 0:
+		return nil
+	case len(torrents):
+		// The shell says more than rTorrent does, which says that it failed.
+		if err := possible(); err != nil {
+			return err
+		}
+		return fmt.Errorf("from %s to %s: %w", from, to, err)
+	}
+	return fmt.Errorf("the data is at %s now, but rTorrent did not take %s there: %w", to, refused[0].Name, err)
 }
 
 // moveCalls are the calls that move the data of torrents: two for each that

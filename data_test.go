@@ -24,7 +24,8 @@ type host struct {
 	disk, root string
 	// tools is a folder whose programs come before the shell's own.
 	tools string
-	// refuses is a directory this rTorrent takes no torrent to.
+	// refuses is a directory this rTorrent takes no torrent to, or the name of a
+	// torrent that it takes nowhere.
 	refuses string
 
 	// hangsUp has it close the connection once it has moved something.
@@ -102,6 +103,10 @@ func (h *host) files() string {
 			}
 			return nil
 		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			found = append(found, name+"@")
+			return nil
+		}
 		text, err := os.ReadFile(file)
 		found = append(found, name+"="+string(text))
 		return err
@@ -129,13 +134,19 @@ func (h *host) answer(_ string, call xmlrpcMethodCall) string {
 		torrent := h.torrents[*call.Params[0].Value.String]
 		return arrayResponse(rowOf(map[string]string{"f.path": stringValue(torrent.name), "f.size_bytes": intValue(1),
 			"f.size_chunks": intValue(1), "f.completed_chunks": intValue(1), "f.priority": intValue(1)}, fileFields))
-	case "execute.capture_nothrow":
+	case "execute.capture_nothrow", "execute.raw":
 		var words []string
 		for _, param := range call.Params[1:] {
 			words = append(words, *param.Value.String)
 		}
-		text, _ := h.run(words)
-		return response(stringValue(text))
+		text, ok := h.run(words)
+		if call.MethodName == "execute.capture_nothrow" {
+			return response(stringValue(text))
+		}
+		if !ok {
+			return topLevelFault(-503, "Bad return code.")
+		}
+		return response(intValue(0))
 	}
 	return topLevelFault(-506, "Method '"+call.MethodName+"' not defined")
 }
@@ -214,7 +225,7 @@ func (h *host) command(torrent *hosted, text string) (bool, error) {
 		if torrent.open {
 			h.t.Errorf("the directory of %s changed while it was open", torrent.name)
 		}
-		if h.refuses == arguments[0] {
+		if h.refuses == arguments[0] || h.refuses == torrent.name {
 			return false, fmt.Errorf("Download directory is protected: '%s'.", arguments[0])
 		}
 		torrent.directory = arguments[0]
@@ -338,6 +349,22 @@ func TestMakeDirectory(t *testing.T) {
 	}
 }
 
+// The folders are made in a real shell, too, whatever they are called.
+func TestMakeDirectoryInAShell(t *testing.T) {
+	h, client := newHost(t)
+	for _, folder := range []string{"tv/new", "tv/new", "-p", "~root", "it's $(touch run)", "."} {
+		if err := client.MakeDirectory(h.root, folder); err != nil {
+			t.Errorf("%q: %v", folder, err)
+		}
+	}
+	if err := client.MakeDirectory(h.root+"/unmounted", "tv"); err == nil {
+		t.Error("made a folder in one that does not exist")
+	}
+	if got, want := h.files(), "-p/ it's $(touch run)/ tv/new/ ~root/"; got != want {
+		t.Errorf("made %s, want %s", got, want)
+	}
+}
+
 const otherHash = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
 func TestMoveData(t *testing.T) {
@@ -379,9 +406,13 @@ func TestMoveDataMovesAFolderWithAllInIt(t *testing.T) {
 	// Another torrent with the same data, under another name, and not running.
 	again := h.add(otherHash, "Show.S01", "in/Show S01", true)
 	h.torrents[testHash].active = true
-	if err := client.MoveDataContext(context.Background(), h.root, "tv", show, again); err != nil {
-		t.Fatal(err)
+	// The first try is into a folder whose name only starts like the data's.
+	for _, folder := range []string{"in/Show S01 and more", "tv"} {
+		if err := client.MoveDataContext(context.Background(), h.root, folder, show, again); err != nil {
+			t.Fatal(err)
+		}
 	}
+	os.Remove(filepath.Join(h.disk, "in", "Show S01 and more"))
 	if got, want := h.files(), "in/other=Show S01 tv/Show S01/e01=Show S01 tv/Show S01/subs/e01.srt=Show S01 tv/old=Show S01"; got != want {
 		t.Errorf("files are %s, want %s", got, want)
 	}
@@ -425,7 +456,7 @@ func TestMoveDataRefuses(t *testing.T) {
 		}},
 		{"something there", "out", "there is something at ", func(h *host) { h.write("out/film/b.mkv", "mine") }},
 		{"no base", "../gone/out", "there is no folder ", nil},
-		{"a file for a folder", "out/film.txt", "rTorrent cannot make the folder ", nil},
+		{"a file for a folder", "out/film.txt", "/out/film.txt: File exists", nil},
 		{"another file system", "new/out", "out are not on one file system, or it has no hard links: Invalid cross-device link", func(h *host) {
 			h.tool("ln", `echo "ln: failed to create hard link '$2' => '$1': Invalid cross-device link" >&2; exit 1`)
 		}},
@@ -452,6 +483,22 @@ func TestMoveDataRefuses(t *testing.T) {
 			}
 		})
 	}
+	t.Run("another file system with a folder", func(t *testing.T) {
+		h, client, film := setUp(t)
+		os.Mkdir(filepath.Join(h.disk, "mine"), 0o755)
+		h.tool("ln", "exit 1")
+		refused(t, h, client.MoveData(h.root, "mine", film), "are not on one file system")
+		if got := h.files(); !strings.Contains(got, " mine/ ") {
+			t.Errorf("files are %s: it removed an empty folder that was there", got)
+		}
+	})
+	t.Run("a dead link there", func(t *testing.T) {
+		h, client, film := setUp(t)
+		if err := os.Symlink(filepath.Join(h.disk, "gone"), filepath.Join(h.disk, "out", "film")); err != nil {
+			t.Skip(err)
+		}
+		refused(t, h, client.MoveData(h.root, "out", film), "there is something at ")
+	})
 	t.Run("different data", func(t *testing.T) {
 		h, client, film := setUp(t)
 		refused(t, h, client.MoveData(h.root, "out", film, h.add(otherHash, "other", "in", false, "in/other")), "film and other do not have the same data")
@@ -527,6 +574,27 @@ func TestMoveDataUndoesWhatFailed(t *testing.T) {
 			}
 		})
 	}
+	// One torrent that rTorrent leaves where it was is an error, too.
+	t.Run("rTorrent refuses the second", func(t *testing.T) {
+		h, client := newHost(t)
+		film := h.add(testHash, "film", "in/film", true, "in/film/a.mkv")
+		h.refuses = "again"
+		err := client.MoveData(h.root, "out", film, h.add(otherHash, "again", "in/film", true))
+		if want := "the data is at " + h.root + "/out/film now, but rTorrent did not take again there: "; err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "is protected: '"+h.root+"/out/film'") {
+			t.Errorf("the error is %v", err)
+		}
+	})
+	t.Run("the data is lost", func(t *testing.T) {
+		h, client := newHost(t)
+		film := h.add(testHash, "film", "in/film", true, "in/film/a.mkv")
+		h.tool("mv", `rm -r "$1"; exit 1`)
+		if err := client.MoveData(h.root, "out", film); err == nil || !strings.Contains(err.Error(), "there is no data at ") {
+			t.Errorf("the error is %v", err)
+		}
+		if got := h.torrents[testHash].directory; got != h.root+"/in/film" {
+			t.Errorf("rTorrent looks for the data in %s", got)
+		}
+	})
 	// Whatever is wrong by then is what the error says.
 	t.Run("something came in between", func(t *testing.T) {
 		h, client := newHost(t)
