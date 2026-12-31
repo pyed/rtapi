@@ -537,11 +537,23 @@ func checkStart(t *testing.T, rt *Rtorrent) {
 		t.Logf("a torrent whose data is gone has the message %q", torrent.Message)
 	}
 	do("write", os.WriteFile(file, data, 0o600))
+	started("a torrent whose data is back", kept)
+	if torrent := settled(kept); torrent.Percent != "100%" {
+		t.Errorf("a torrent whose data is back downloads it again: %+v", torrent)
+	}
+
+	// Once a check finds the data, it is no longer missing.
+	do("remove", os.Remove(file))
+	do("check", rt.CheckContext(ctx, &Torrent{Hash: kept}))
+	if torrent := settled(kept); torrent.Active || torrent.State != Error {
+		t.Errorf("a torrent whose data is gone again: %+v", torrent)
+	}
+	do("write", os.WriteFile(file, data, 0o600))
 	do("check", rt.CheckContext(ctx, &Torrent{Hash: kept}))
 	if torrent := settled(kept); torrent.Active || torrent.State != Complete || torrent.Percent != "100%" {
-		t.Errorf("a torrent whose data is back: %+v", torrent)
+		t.Errorf("a torrent whose data was found: %+v", torrent)
 	}
-	started("a torrent whose data is back", kept)
+	started("a torrent whose data was found", kept)
 }
 
 // loadLarge loads a .torrent file too large for xmlrpc-c's default request

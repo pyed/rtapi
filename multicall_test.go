@@ -240,7 +240,7 @@ func TestStartClearsTheWayFirst(t *testing.T) {
 	}
 	for i, torrent := range torrents {
 		first, second := calls[2*i], calls[2*i+1]
-		if first.method != "branch" || !slices.Equal(first.params, []string{torrent.Hash, halfStarted.command, "[d.close= d.stop=]", notRunning.command, "d.stop="}) ||
+		if first.method != "branch" || !slices.Equal(first.params, []string{torrent.Hash, stale.command, "[d.close= d.stop=]", notRunning.command, "d.stop="}) ||
 			second.method != "d.start" || !slices.Equal(second.params, []string{torrent.Hash}) {
 			t.Fatalf("torrent %d was started with %v and %v", i, first, second)
 		}

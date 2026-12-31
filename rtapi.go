@@ -1004,16 +1004,18 @@ var (
 	// notRunning holds for torrents that rTorrent neither runs nor has in line
 	// for a check of their data, after which it runs those that are started.
 	notRunning = allOf(zero("d.is_active"), anyOf(zero("d.hashing"), nonZero("d.hashing_failed")))
-	// halfStarted holds for those it has down as started, or never ran.
-	halfStarted = allOf(notRunning, anyOf(nonZero("d.state"), zero("d.timestamp.started")))
+	// stale holds for those that rTorrent may have open as they no longer are.
+	// It keeps a torrent it failed to start open without its files, so that it
+	// fails again even when the folder that was missing is there. And it does
+	// not look at the files of an open torrent again, so it would download data
+	// that is back, as when a disk is mounted after all.
+	stale = allOf(notRunning, anyOf(nonZero("d.state"), zero("d.complete")))
 	// restart has rTorrent put a torrent that does not run in a state from
-	// which d.start starts it. It ignores d.start for one it has down as
-	// started, so that is stopped. One it failed to start, as when the disk it
-	// goes on was not mounted, stays open without its files, and fails again
-	// until it is closed. Others stay open, as a closed torrent has its files
-	// looked at before it starts.
+	// which d.start starts it, with the data there is. rTorrent ignores d.start
+	// for one it has down as started, so those are stopped, and stale ones are
+	// closed, after which rTorrent looks at their files before it starts them.
 	restart = methodCall{"branch", []xmlrpcValue{
-		newStringValue(halfStarted.command), newListValue("d.close=", "d.stop="),
+		newStringValue(stale.command), newListValue("d.close=", "d.stop="),
 		newStringValue(notRunning.command), newStringValue("d.stop="),
 	}}
 )
@@ -1021,7 +1023,8 @@ var (
 // Start takes a *Torrent or more to 'd.start' it/them. That alone does nothing
 // for a torrent that rTorrent was told to start before and does not run, because
 // it is paused, or was closed when its disk filled up, or could not be started.
-// Start starts those as well.
+// Start starts those as well. Data that is back since rTorrent missed it is
+// checked first, rather than downloaded again.
 func (r *Rtorrent) Start(ts ...*Torrent) error {
 	return r.StartContext(context.Background(), ts...)
 }
