@@ -274,6 +274,20 @@ func TestDeleteMetadataThatFails(t *testing.T) {
 	}
 }
 
+func TestResumeHonorsTheCallersCleanupContext(t *testing.T) {
+	ts := named("A")
+	f := &farewell{keeps: ts[0].Hash, active: map[string]bool{ts[0].Hash: true}}
+	cleanup, end := context.WithCancel(t.Context())
+	end()
+	ctx := WithResumeContext(t.Context(), cleanup)
+	if err := f.client(t, time.Minute, time.Millisecond).DeleteMetadataContext(ctx, ts...); err == nil {
+		t.Fatal("the removal succeeded")
+	}
+	if requests, _ := f.seen(); len(requests) != 2 || requests[1] != "d.erase:A" {
+		t.Errorf("requests with no time left for cleanup: %q", requests)
+	}
+}
+
 // When the request that stops the last of many torrents fails, those that were
 // stopped before start again.
 func TestDeleteMetadataStoppedHalfWay(t *testing.T) {

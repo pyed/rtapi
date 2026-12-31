@@ -125,10 +125,24 @@ func sleep(ctx context.Context, pause time.Duration) bool {
 	}
 }
 
+type resumeContextKey struct{}
+
+// WithResumeContext returns a copy of ctx that lets cleanup bound the attempt
+// to restart torrents after a failed DeleteMetadataContext or MoveDataContext.
+// By default that attempt has five seconds even if ctx has ended. A program
+// shutting down can supply a cleanup context that ends sooner.
+func WithResumeContext(ctx, cleanup context.Context) context.Context {
+	return context.WithValue(ctx, resumeContextKey{}, cleanup)
+}
+
 // resume starts torrents that were stopped for something that did not come
 // about, even if that is because ctx is done.
 func (r *Rtorrent) resume(ctx context.Context, hashes []string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resumeTimeout)
+	cleanup, ok := ctx.Value(resumeContextKey{}).(context.Context)
+	if !ok {
+		cleanup = context.WithoutCancel(ctx)
+	}
+	ctx, cancel := context.WithTimeout(cleanup, resumeTimeout)
 	defer cancel()
 	torrents := make([]*Torrent, len(hashes))
 	for i, hash := range hashes {
