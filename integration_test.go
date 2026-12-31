@@ -475,7 +475,16 @@ func checkStart(t *testing.T, rt *Rtorrent) {
 	}
 
 	file := path.Join(dir, "kept")
-	do("write", os.WriteFile(file, data, 0o600))
+	// The data has an old date, as data that comes back does. A check that
+	// misses a file can make an empty one, and rTorrent takes a file with the
+	// date it knows for unchanged.
+	old := time.Now().Add(-time.Hour)
+	write := func() {
+		t.Helper()
+		do("write", os.WriteFile(file, data, 0o600))
+		do("date", os.Chtimes(file, old, old))
+	}
+	write()
 	kept, lost := load("kept", dir), load("lost", path.Join(dir, "not", "there"))
 	defer func() {
 		if err := rt.DeleteMetadataContext(ctx, &Torrent{Hash: kept}, &Torrent{Hash: lost}); err != nil {
@@ -536,7 +545,7 @@ func checkStart(t *testing.T, rt *Rtorrent) {
 	} else {
 		t.Logf("a torrent whose data is gone has the message %q", torrent.Message)
 	}
-	do("write", os.WriteFile(file, data, 0o600))
+	write()
 	started("a torrent whose data is back", kept)
 	if torrent := settled(kept); torrent.Percent != "100%" {
 		t.Errorf("a torrent whose data is back downloads it again: %+v", torrent)
@@ -548,7 +557,7 @@ func checkStart(t *testing.T, rt *Rtorrent) {
 	if torrent := settled(kept); torrent.Active || torrent.State != Error {
 		t.Errorf("a torrent whose data is gone again: %+v", torrent)
 	}
-	do("write", os.WriteFile(file, data, 0o600))
+	write()
 	do("check", rt.CheckContext(ctx, &Torrent{Hash: kept}))
 	if torrent := settled(kept); torrent.Active || torrent.State != Complete || torrent.Percent != "100%" {
 		t.Errorf("a torrent whose data was found: %+v", torrent)
