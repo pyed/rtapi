@@ -462,8 +462,11 @@ func readMethodResponse(r io.Reader, limit, length int64) ([]byte, error) {
 		limit = DefaultMaxResponseSize
 	}
 	payload, err := readResponse(r, limit, length)
+	if err == nil && len(payload) == 0 {
+		err = io.EOF
+	}
 	if err != nil {
-		return nil, fmt.Errorf("rtapi: read response: %w", err)
+		return nil, markedError{fmt.Errorf("rtapi: read response: %w", err), ErrNoAnswer}
 	}
 	if int64(len(payload)) > limit {
 		return nil, fmt.Errorf("rtapi: %w: it exceeds %d bytes", errTooLong, limit)
@@ -471,6 +474,9 @@ func readMethodResponse(r io.Reader, limit, length int64) ([]byte, error) {
 	start := bytes.Index(payload, []byte("<methodResponse"))
 	if start == -1 {
 		return nil, fmt.Errorf("rtapi: XML-RPC methodResponse not found")
+	}
+	if bytes.LastIndex(payload, []byte("</methodResponse")) < start {
+		return nil, markedError{fmt.Errorf("rtapi: read response: %w", io.ErrUnexpectedEOF), ErrNoAnswer}
 	}
 	return payload[start:], nil
 }
@@ -584,6 +590,11 @@ var ErrNotFound = errors.New("rtapi: no such torrent")
 // data of a large .torrent file (DownloadRaw) makes one. SetRequestLimit
 // raises rTorrent's limit.
 var ErrRequestTooLarge = errors.New("rtapi: request larger than rTorrent accepts")
+
+// ErrNoAnswer is what errors.Is finds in the error of a request that rTorrent
+// did not answer, or not to the end: it could not be reached, took too long, or
+// went away meanwhile. It may have done what it was asked, or may yet do it.
+var ErrNoAnswer = errors.New("rtapi: no answer")
 
 // markedError is an error that also matches mark with errors.Is. Its text is
 // the error's own.
@@ -780,7 +791,7 @@ func (r *Rtorrent) exchange(ctx context.Context, req string) ([]byte, error) {
 	}
 	var payload []byte
 	if err != nil {
-		err = fmt.Errorf("rtapi: send request: %w", err)
+		err = markedError{fmt.Errorf("rtapi: send request: %w", err), ErrNoAnswer}
 	} else {
 		defer body.Close()
 		payload, err = readMethodResponse(body, r.MaxResponseSize, length)

@@ -909,6 +909,67 @@ func TestHTTPClientSendsHTTPRequests(t *testing.T) {
 	}
 }
 
+// A request that got no answer, or a part of one, is told apart from one that
+// rTorrent refused: it may have been carried out.
+func TestRequestsWithoutAnAnswer(t *testing.T) {
+	whole := response(intValue(0))
+	stop := func(client *Rtorrent) error { return client.Stop(&Torrent{Hash: testHash}) }
+	answering := func(answer string) error {
+		return stop(testClient(t, func(string, xmlrpcMethodCall) string { return answer }))
+	}
+	serving := func(handler http.HandlerFunc) error {
+		server := httptest.NewServer(handler)
+		defer server.Close()
+		client, err := NewClient(server.URL + "/RPC2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stop(client)
+	}
+	xmlOf := func(answer string) string { return answer[strings.Index(answer, "<?xml"):] }
+	slow := testClient(t, func(string, xmlrpcMethodCall) string {
+		time.Sleep(100 * time.Millisecond)
+		return whole
+	})
+	slow.Timeout = 20 * time.Millisecond
+	nobody := testClient(t, nil)
+	nobody.network, nobody.address = "unix", filepath.Join(t.TempDir(), "rpc.socket")
+
+	for _, test := range []struct {
+		name string
+		err  error
+		want string // in the error
+	}{
+		{"none", answering(""), "read response: EOF"},
+		{"the start", answering(whole[:len(whole)-3-len("</methodResponse>")]), "unexpected EOF"},
+		{"an end cut short", answering(whole[:len(whole)-len("</methodResponse>")]), "unexpected EOF"},
+		{"too late", stop(slow), context.DeadlineExceeded.Error()},
+		{"nobody there", stop(nobody), "dial unix"},
+		{"canceled", nobody.StopContext(canceledContext(), &Torrent{Hash: testHash}), context.Canceled.Error()},
+		{"a web server without rTorrent", serving(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "", http.StatusBadGateway) }), "502 Bad Gateway"},
+		{"a web server that ends", serving(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }), "EOF"},
+		{"a web server that ends half way", serving(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(xmlOf(whole))))
+			io.WriteString(w, xmlOf(whole)[:50])
+		}), "unexpected EOF"},
+	} {
+		if !errors.Is(test.err, ErrNoAnswer) || !strings.Contains(test.err.Error(), test.want) || strings.Contains(test.err.Error(), "no answer") {
+			t.Errorf("%s: %v", test.name, test.err)
+		}
+	}
+	for name, err := range map[string]error{
+		"a fault":           answering(topLevelFault(-501, "Could not find info-hash.")),
+		"another fault":     answering(topLevelFault(-503, "Not now.")),
+		"one for a torrent": answering(arrayResponse(fault(-501, "Could not find info-hash."))),
+		"no XML-RPC":        answering("Status: 200 OK\r\n\r\n<html>Hello</html>"),
+		"nonsense":          answering("Status: 200 OK\r\n\r\n<methodResponse><params></methodResponse>"),
+	} {
+		if err == nil || errors.Is(err, ErrNoAnswer) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestAddressSelectsTransport(t *testing.T) {
 	for _, address := range []string{"localhost:5000", "127.0.0.1:5000", "rtorrent.invalid:5000"} {
 		_, err := NewRtorrentContext(canceledContext(), address)

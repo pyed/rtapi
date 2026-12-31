@@ -73,7 +73,9 @@ Responses default to a 16 MiB safety bound; set `Rtorrent.MaxResponseSize` when
 a legitimately large library needs more. Transport errors, malformed responses,
 and XML-RPC faults are returned to the caller; `errors.As` can inspect an
 `*rtapi.XMLRPCFault`, or the `*rtapi.HTTPError` of a web server that answers for
-rTorrent, as when the credentials are wrong or rTorrent is down.
+rTorrent, as when the credentials are wrong or rTorrent is down. Errors of
+requests that got no answer, or only a part of one, match `rtapi.ErrNoAnswer`
+with `errors.Is`: rTorrent may have done what they asked.
 
 Calls that change torrents, such as `Stop`, `SetLabel`, and `DeleteMetadata`,
 take any number of them, and try every one. When some fail, the error is a
@@ -229,15 +231,15 @@ torrent without a tracker no longer makes `GetTorrent`, `Torrents`, and
 closed, or that failed to start before, and torrents rTorrent stopped for an
 error are in the state `Error`. `Files` knows that a finished torrent's files
 are complete before rTorrent has opened it. It adds `BatchError`, `HTTPError`,
-`ErrRequestTooLarge` and `SetRequestLimit`, `Announce`, `MakeDirectory`,
-`MoveData`, `Metainfo`, `GetTrackers`, `AllTrackers`, and `ReplaceTrackers`,
-`ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
-`Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
-`DownTotal`, `Left`, `MainTracker`, `Partial`, `Peers`, and `Seeds`. `ETA` no
-longer counts skipped files, and `Tracker` skips trackers that are disabled.
-Lists use less than half the memory, and the trackers of a large library come in
-one request that takes rTorrent a fraction of the time. `scgi://` and `unix://`
-addresses work.
+`ErrNoAnswer`, `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`,
+`MakeDirectory`, `MoveData`, `Metainfo`, `GetTrackers`, `AllTrackers`, and
+`ReplaceTrackers`, `ListOptions.Fields` and `ListOptions.Where`, `Count`,
+`GetTorrents`, `Transfer.Started`, `Stats.Session` and `Stats.Time`, and
+`Torrent`'s `Active`, `DownTotal`, `Left`, `MainTracker`, `Partial`, `Peers`,
+and `Seeds`. `ETA` no longer counts skipped files, and `Tracker` skips trackers
+that are disabled. Lists use less than half the memory, and the trackers of a
+large library come in one request that takes rTorrent a fraction of the time.
+`scgi://` and `unix://` addresses work.
 
 Upgrading from v0:
 
