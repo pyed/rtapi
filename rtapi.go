@@ -1075,7 +1075,7 @@ func (r *Rtorrent) SpeedsContext(ctx context.Context) (down, up uint64, err erro
 type Stats struct {
 	ThrottleUp, ThrottleDown, TotalUp, TotalDown uint64
 	Port, Directory                              string
-	// PID is rTorrent's process ID, which changes when rTorrent restarts.
+	// PID is rTorrent's process ID. A container can reuse it after a restart.
 	PID int
 	// Session is the directory where rTorrent keeps its torrents across
 	// restarts, or "" when it has none and forgets them.

@@ -82,6 +82,31 @@ func TestListFetchesTrackersOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+func TestLoadDates(t *testing.T) {
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		want := []nestedCall{{"d.load_date", []string{"a"}}, {"d.load_date", []string{"gone"}}, {"d.load_date", []string{"b"}}}
+		if got := nestedCalls(call); !reflect.DeepEqual(got, want) {
+			t.Errorf("asked for load dates with %+v", got)
+		}
+		return arrayResponse(result(intValue(12)), fault(-501, "Could not find info-hash."), result(intValue(34)))
+	})
+	if got, err := client.LoadDates("a", "gone", "b"); err != nil || !maps.Equal(got, map[string]uint64{"a": 12, "b": 34}) {
+		t.Errorf("load dates = %v, %v", got, err)
+	}
+	if got, err := client.LoadDates(); err != nil || len(got) != 0 {
+		t.Errorf("no torrents = %v, %v", got, err)
+	}
+	if _, err := client.LoadDates(" "); err == nil {
+		t.Error("accepted a blank hash")
+	}
+	for _, bad := range []string{arrayResponse(fault(-503, "refused")), arrayResponse(result(stringValue("bad"))), topLevelFault(-503, "failed")} {
+		client := testClient(t, func(string, xmlrpcMethodCall) string { return bad })
+		if _, err := client.LoadDates("a"); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
 func TestHashesAsksOnlyForHashes(t *testing.T) {
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		var params []string

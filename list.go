@@ -269,6 +269,44 @@ func (r *Rtorrent) HashesContext(ctx context.Context) ([]string, error) {
 	})
 }
 
+// LoadDates returns the Unix seconds when this run of rTorrent loaded each
+// torrent, by the hash given, omitting torrents it doesn't have. Unlike the
+// time a torrent started, this changes across restarts, even in a container
+// that reuses a process ID.
+func (r *Rtorrent) LoadDates(hashes ...string) (map[string]uint64, error) {
+	return r.LoadDatesContext(context.Background(), hashes...)
+}
+
+// LoadDatesContext is LoadDates with a context.
+func (r *Rtorrent) LoadDatesContext(ctx context.Context, hashes ...string) (map[string]uint64, error) {
+	for i, hash := range hashes {
+		if strings.TrimSpace(hash) == "" {
+			return nil, fmt.Errorf("rtapi: torrent hash %d must not be empty", i)
+		}
+	}
+	answers, err := r.multicall(ctx, callEach("d.load_date", hashes))
+	if err != nil {
+		return nil, err
+	}
+	dates := make(map[string]uint64, len(hashes))
+	for i, answer := range answers {
+		if errors.Is(answer.err, ErrNotFound) {
+			continue
+		}
+		if answer.err != nil {
+			return nil, fmt.Errorf("rtapi: get load date: %w", answer.err)
+		}
+		value, err := answer.value.firstArrayValue()
+		if err == nil {
+			dates[hashes[i]], err = value.uint64Value()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("rtapi: parse load date: %w", err)
+		}
+	}
+	return dates, nil
+}
+
 // Count returns how many torrents rTorrent has, which it knows without
 // looking at them.
 func (r *Rtorrent) Count() (int, error) {

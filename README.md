@@ -142,7 +142,8 @@ stay within the 512 KiB rTorrent accepts by default.
   again for every torrent each time it starts, so `Started` is the better
   guide to when a torrent was added. `Torrent.Added` is `Started`, or `Age`
   for a torrent that never started, and `ByAdded` sorts by it; `ByAge`
-  orders torrents by the time they were loaded.
+  orders torrents by the time they were loaded. `LoadDates` asks for just
+  that time for the hashes you give it.
 - `Torrent.State` is `Error` for a torrent that runs and has a `Message`, as
   when its tracker does not answer, and for one that rTorrent stopped because
   its disk filled up or data it had is gone. `Torrent.Active` says whether
@@ -175,7 +176,9 @@ stay within the 512 KiB rTorrent accepts by default.
   it adds the new address, disables the old one, and changes the `.torrent` files
   in rTorrent's session directory, where the new one would otherwise be missing
   after rTorrent has restarted twice. Until it restarts, the old address is
-  listed, disabled, and `d.save_full_session` would write it back.
+  listed, disabled, and `d.save_full_session` would write it back. Leave
+  the full save to rTorrent on load. A second one may still be waiting to
+  run when you change the tracker.
 - `Announce` has torrents announce themselves to their trackers now rather than
   when they are next due, as after a tracker was down.
 - `Torrent.Label` is `d.custom1`, where ruTorrent keeps its label, and
@@ -216,7 +219,7 @@ thousands of torrents. If rTorrent drops `d.multicall2`, as it plans to,
 listing switches to `d.multicall`.
 
 v1.2.0 adds `Torrent.Started`, and v1.3.0 adds `Transfers`, `Stats.PID`
-(rTorrent's process ID, which tells when rTorrent has restarted),
+(rTorrent's process ID, which a container can reuse after a restart),
 `Torrent.Private`, `SetLabel`, `FreeDiskSpaces`, and `Connections`.
 
 v1.4.0 refuses a load's `Dir` or `Label` that rTorrent would run as a command
@@ -236,7 +239,7 @@ are complete before rTorrent has opened it. It adds `BatchError`, `HTTPError`,
 `ErrNoAnswer`, `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`,
 `MakeDirectory`, `MoveData`, `Metainfo`, `GetTrackers`, `AllTrackers`, and
 `ReplaceTrackers`, `ListOptions.Fields` and `ListOptions.Where`, `Count`,
-`GetTorrents`, `Transfer.Started`, `Stats.Session` and `Stats.Time`, and
+`GetTorrents`, `LoadDates`, `Transfer.Started`, `Stats.Session` and `Stats.Time`, and
 `Torrent`'s `Active`, `DownTotal`, `Left`, `MainTracker`, `Partial`, `Peers`,
 and `Seeds`. `ETA` no longer counts skipped files, and `Tracker` skips trackers
 that are disabled. Lists use less than half the memory, and the trackers of a

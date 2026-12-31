@@ -478,6 +478,41 @@ func TestReplaceTrackersLooksAgain(t *testing.T) {
 	}
 }
 
+func TestReplaceTrackersWaitsForSession(t *testing.T) {
+	b := newRetrackBench(t)
+	var torrents []*Torrent
+	for _, letter := range []string{"A", "B", "C"} {
+		torrent := b.load(letter, nil, Tracker{Address: oldTracker, Enabled: true})
+		torrents = append(torrents, torrent)
+		if letter != "B" {
+			file := filepath.Join(b.disk, "it's a $session", torrent.Hash+".torrent")
+			if err := os.Rename(file, file+".new"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A and C appear just after the first read. Reading B twice would
+	// return a broken file. The write script also uses head, on stdin.
+	b.tool("head", `case "$3" in
+	*.torrent)
+		if [ -f "$3.new" ]; then mv "$3.new" "$3"; exit 1; fi
+		if [ -f "$3.read" ]; then echo broken; exit; fi
+		touch "$3.read" ;;
+esac
+exec /usr/bin/head "$@"`)
+	if err := b.client.ReplaceTrackers(moveTracker, torrents...); err != nil {
+		t.Fatal(err)
+	}
+	if b.runs != 3 {
+		t.Errorf("it took %d runs, want two reads and one write", b.runs)
+	}
+	for _, letter := range []string{"A", "B", "C"} {
+		if !strings.Contains(b.fileOf(letter), newTracker) || b.listOf(letter) != "(0:"+oldTracker+") 0:"+newTracker {
+			t.Errorf("%s did not change on disk and in rTorrent", letter)
+		}
+	}
+}
+
 func TestReplaceTrackersThatFails(t *testing.T) {
 	b := newRetrackBench(t)
 	// More than fit in one go, of which some cannot change.
@@ -524,8 +559,8 @@ func TestReplaceTrackersThatFails(t *testing.T) {
 			t.Errorf("the old tracker of torrent %d is enabled: %v", i, hosted.list[0].Enabled)
 		}
 	}
-	if b.runs != 4 {
-		t.Errorf("it took %d runs", b.runs)
+	if b.runs != 8 {
+		t.Errorf("it took %d runs, want two batches of two and four retries of the missing file", b.runs)
 	}
 	if got := b.left(); got != filepath.FromSlash(file(folder)+".rtapi") {
 		t.Errorf("it left %s", got)

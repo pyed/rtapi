@@ -406,7 +406,8 @@ done`
 // well: up to 0.16, rTorrent forgets trackers that are not in there when it
 // restarts for the second time. It has rTorrent run a shell for this, as
 // MoveData does. Its command d.save_full_session puts the old address back
-// there, so do not call it for these torrents until rTorrent restarted.
+// there, even if queued before the change. Leave the full save to rTorrent
+// when it loads the torrent, and use d.save_resume until it restarts.
 //
 // Running torrents are announced to the new tracker when they would have been
 // to the old one. A *BatchError says which torrents have not changed.
@@ -529,7 +530,7 @@ func (r *Rtorrent) replaceInFiles(ctx context.Context, session string, changes [
 	for i, change := range changes {
 		files[i] = strings.ToUpper(change.hash) + ".torrent"
 	}
-	heads, err := r.lines(ctx, len(files), readHeads, append([]string{session, strconv.Itoa(headSize)}, files...)...)
+	heads, err := r.sessionHeads(ctx, session, files)
 	if err != nil {
 		return err
 	}
@@ -571,6 +572,44 @@ func (r *Rtorrent) replaceInFiles(ctx context.Context, session string, changes [
 		}
 	}
 	return nil
+}
+
+// sessionHeads reads the start of each .torrent file. Newer rTorrents queue
+// the full save at load and rename the file into place in another thread.
+// Give missing files about two seconds, without tying up rTorrent between
+// reads or reading the other files again.
+func (r *Rtorrent) sessionHeads(ctx context.Context, session string, files []string) ([]string, error) {
+	read := func(names []string) ([]string, error) {
+		return r.lines(ctx, len(names), readHeads, append([]string{session, strconv.Itoa(headSize)}, names...)...)
+	}
+	heads, err := read(files)
+	if err != nil {
+		return nil, err
+	}
+	for pause := 125 * time.Millisecond; pause <= time.Second; pause *= 2 {
+		var missing []string
+		for i, head := range heads {
+			if head == "" {
+				missing = append(missing, files[i])
+			}
+		}
+		if len(missing) == 0 {
+			break
+		}
+		if !sleep(ctx, pause) {
+			return nil, ctx.Err()
+		}
+		retried, err := read(missing)
+		if err != nil {
+			return nil, err
+		}
+		for i, head := range heads {
+			if head == "" {
+				heads[i], retried = retried[0], retried[1:]
+			}
+		}
+	}
+	return heads, nil
 }
 
 // lines has rTorrent run a script that writes a number of lines.

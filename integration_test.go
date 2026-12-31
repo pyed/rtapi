@@ -981,10 +981,8 @@ func TestIntegrationAcrossRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitStarted(t, rt, hash)
-		// Save the torrent's session now, rather than rely on the shutdown.
-		if _, err := rt.call(ctx, "d.save_full_session", newStringValue(hash)); err != nil {
-			t.Fatal(err)
-		}
+		// Loading already queues a full save. A second one could put the
+		// original tracker back after the change on an asynchronous writer.
 		if err := rt.ReplaceTrackersContext(ctx, replace, &Torrent{Hash: hash}); err != nil {
 			t.Fatal(err)
 		}
@@ -996,6 +994,9 @@ func TestIntegrationAcrossRestart(t *testing.T) {
 		t.Cleanup(func() { rt.DeleteMetadata(torrent) })
 		if torrent.Started == 0 || torrent.Age <= torrent.Started {
 			t.Fatalf("after the restart, Started = %d and Age = %d; want Started kept and Age later", torrent.Started, torrent.Age)
+		}
+		if dates, err := rt.LoadDatesContext(ctx, hash); err != nil || dates[hash] != torrent.Age {
+			t.Fatalf("after the restart, LoadDates = %v, %v, want %d", dates, err, torrent.Age)
 		}
 		// Now the new address is in the torrent, and the old one is gone.
 		if trackers, err := rt.GetTrackersContext(ctx, hash); err != nil || len(trackers) != 1 || !trackers[0].Enabled || trackers[0].Address != "http://moved.invalid:6969/announce" {
