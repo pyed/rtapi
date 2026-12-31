@@ -20,7 +20,7 @@ type Fields uint
 const (
 	FieldHash     Fields = 1 << iota // Hash, which is there whatever else is
 	FieldName                        // Name
-	FieldState                       // State, Message, and Partial
+	FieldState                       // State, Active, Message, and Partial
 	FieldSize                        // Size, Completed, Percent, and Left
 	FieldSpeed                       // DownRate and UpRate, and with FieldSize, ETA
 	FieldTotals                      // UpTotal, DownTotal, and Ratio
@@ -61,10 +61,9 @@ type torrentField struct {
 // Torrent holds in another form.
 type torrentParts struct {
 	*Torrent
-	active, complete, hashing, multiFile, private uint64
-	ratio, trackers, wantedChunks, chunkSize      uint64
-	peers, seeds                                  uint64
-	connection                                    string
+	active, complete, hashing, hashingFailed uint64
+	multiFile, private, trackers, ratio      uint64
+	wantedChunks, chunkSize, peers, seeds    uint64
 }
 
 func textField(getter string, in Fields, target func(*torrentParts) *string) torrentField {
@@ -97,8 +96,8 @@ var torrentFields = []torrentField{
 	numberField("d.timestamp.finished", FieldFinished, func(t *torrentParts) *uint64 { return &t.Finished }),
 	textField("d.message", FieldState, func(t *torrentParts) *string { return &t.Message }),
 	numberField("d.is_active", FieldState, func(t *torrentParts) *uint64 { return &t.active }),
-	textField("d.connection_current", FieldState, func(t *torrentParts) *string { return &t.connection }),
 	numberField("d.hashing", FieldState, func(t *torrentParts) *uint64 { return &t.hashing }),
+	numberField("d.hashing_failed", FieldState, func(t *torrentParts) *uint64 { return &t.hashingFailed }),
 	numberField("d.complete", FieldState|FieldSize, func(t *torrentParts) *uint64 { return &t.complete }),
 	numberField("d.wanted_chunks", FieldState|FieldSize, func(t *torrentParts) *uint64 { return &t.wantedChunks }),
 	numberField("d.chunk_size", FieldSize, func(t *torrentParts) *uint64 { return &t.chunkSize }),
@@ -149,6 +148,7 @@ func parseTorrent(parts Fields, fields []torrentField, values []xmlrpcValue) (*T
 		t.ETA = secondsLeft(t.Left, t.DownRate)
 	}
 	if parts.has(FieldState) {
+		t.Active = read.active != 0
 		t.Partial = read.complete == 0 && read.wantedChunks == 0
 		t.State = read.state()
 	}
@@ -173,20 +173,34 @@ func secondsLeft(left, rate uint64) uint64 {
 	return (left-1)/rate + 1
 }
 
+// state is the torrent's State. rTorrent sets d.hashing_failed when it closes a
+// torrent it will not run by itself again: because its disk is nearly full, or
+// its data could not be checked, after which d.hashing stays set too.
 func (t *torrentParts) state() string {
-	switch active := t.active == 1; {
-	case active && t.Message != "":
+	switch active := t.active != 0; {
+	case active && t.Message != "", !active && t.hashingFailed != 0:
 		return Error
 	case t.hashing != 0:
 		return Hashing
-	case active && t.complete == 1:
+	case active && t.complete != 0:
 		return Seeding
-	case active && t.connection == "leech":
+	case active:
 		return Leeching
-	case t.complete == 1:
+	case t.stoppedByError():
+		return Error
+	case t.complete != 0:
 		return Complete
 	}
 	return Stopped
+}
+
+// stoppedByError reports whether the Message of a torrent that does not run
+// says why. What a tracker said last does not, and neither, since a later check
+// found everything, does what a complete torrent once lacked: rTorrent 0.9
+// keeps both.
+func (t *torrentParts) stoppedByError() bool {
+	return t.Message != "" && !strings.HasPrefix(t.Message, "Tracker: [") &&
+		!(t.complete != 0 && strings.Contains(strings.ToLower(t.Message), "hash check"))
 }
 
 // Torrents returns every torrent, with its tracker. List is cheaper when the

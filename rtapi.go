@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,13 +32,18 @@ const (
 	DefaultMaxResponseSize int64 = 16 << 20
 )
 
+// The states a torrent can be in.
 const (
-	Leeching = "Leeching"
-	Seeding  = "Seeding"
-	Complete = "Complete"
-	Stopped  = "Stopped"
-	Hashing  = "Hashing"
-	Error    = "Error"
+	Leeching = "Leeching" // running, with some of its data still missing
+	Seeding  = "Seeding"  // running, with all of it
+	Complete = "Complete" // not running, with all of it
+	Stopped  = "Stopped"  // not running, with some of it missing
+	Hashing  = "Hashing"  // having its data checked, or in line for that
+	// Error is a torrent that runs and has a Message, as when its tracker did
+	// not answer or refused it, or that rTorrent does not run because of
+	// something that went wrong: its disk filled up, or data it had is gone.
+	// rTorrent does not always leave a Message about the latter.
+	Error = "Error"
 )
 
 // Torrent represents a single torrent.
@@ -55,10 +61,14 @@ type Torrent struct {
 	UpTotal   uint64
 	DownTotal uint64 // bytes downloaded, with any downloaded again; rTorrent 0.9.6 restarts it from 0
 	State     string
-	Message   string
-	Tracker   *url.URL
-	Path      string // d.base_path; empty until rTorrent opens the torrent
-	Label     string // d.custom1, where ruTorrent keeps its label, percent-encoded
+	// Active is set while rTorrent runs the torrent, which is then Leeching,
+	// Seeding, or an Error. rTorrent can fail to start a torrent without
+	// saying so, as when it cannot make its folder: it then stays Stopped.
+	Active  bool
+	Message string
+	Tracker *url.URL
+	Path    string // d.base_path; empty until rTorrent opens the torrent
+	Label   string // d.custom1, where ruTorrent keeps its label, percent-encoded
 	// Directory is reported even for torrents rTorrent has not opened: it is
 	// the data directory of a multi-file torrent, or the directory containing
 	// a single-file torrent's file.
@@ -301,8 +311,8 @@ func buildLoadRequest(method string, source xmlrpcParam, dir, label string) (str
 	return marshalMethodCall(xmlrpcMethodCall{MethodName: method, Params: params})
 }
 
-// ErrCommandArgument is the error for a load's directory or label that rTorrent
-// cannot be given safely.
+// ErrCommandArgument is the error for a load's directory or label, or a folder
+// to make, that rTorrent cannot be given safely.
 var ErrCommandArgument = errors.New("rTorrent cannot be given this value safely")
 
 // commandArgument quotes value as one argument of an rTorrent command, such as
@@ -311,13 +321,11 @@ var ErrCommandArgument = errors.New("rTorrent cannot be given this value safely"
 // an argument that starts with $ as a command, quoted or not, and XML cannot
 // carry control characters or invalid UTF-8, so those values are refused.
 func commandArgument(value string) (string, error) {
-	switch {
-	case strings.HasPrefix(value, "$"):
+	if strings.HasPrefix(value, "$") {
 		return "", fmt.Errorf("%w: rTorrent runs a value that starts with $ as a command", ErrCommandArgument)
-	case !utf8.ValidString(value):
-		return "", fmt.Errorf("%w: it is not valid UTF-8", ErrCommandArgument)
-	case strings.ContainsFunc(value, unicode.IsControl):
-		return "", fmt.Errorf("%w: it contains control characters", ErrCommandArgument)
+	}
+	if err := checkText(value); err != nil {
+		return "", err
 	}
 	var quoted strings.Builder
 	quoted.Grow(len(value) + 2)
@@ -330,6 +338,17 @@ func commandArgument(value string) (string, error) {
 	}
 	quoted.WriteByte('"')
 	return quoted.String(), nil
+}
+
+// checkText refuses text that would not reach rTorrent as it is.
+func checkText(value string) error {
+	switch {
+	case !utf8.ValidString(value):
+		return fmt.Errorf("%w: it is not valid UTF-8", ErrCommandArgument)
+	case strings.ContainsFunc(value, unicode.IsControl):
+		return fmt.Errorf("%w: it contains control characters", ErrCommandArgument)
+	}
+	return nil
 }
 
 // marshalMethodCall writes request as encoding/xml would, without its
@@ -907,6 +926,47 @@ func (r *Rtorrent) DownloadRawContext(ctx context.Context, data []byte, options 
 	return nil
 }
 
+// makeDirectory makes the folder $2 inside $1, which it does not make.
+const makeDirectory = `cd "$1" && mkdir -p -- "$2"`
+
+// MakeDirectory makes folder, a path inside base, and the folders between, on
+// rTorrent's machine and as its user. base has to exist: when that is on a disk
+// that is not mounted, nothing is made in its place.
+//
+// A torrent needs this when more than the last folder of its directory is
+// missing. rTorrent makes that one only, and otherwise does not start the
+// torrent, without a word.
+//
+// It has rTorrent run a shell, with the paths as its arguments, and wait for
+// it. In a container that sets no limit on open files, rTorrent 0.9 takes
+// minutes to run anything, during which it does nothing else, so this is for
+// when a torrent does not start rather than for every load.
+func (r *Rtorrent) MakeDirectory(base, folder string) error {
+	return r.MakeDirectoryContext(context.Background(), base, folder)
+}
+
+// MakeDirectoryContext is MakeDirectory with a context.
+func (r *Rtorrent) MakeDirectoryContext(ctx context.Context, base, folder string) error {
+	inside := path.Clean(folder)
+	switch {
+	case !path.IsAbs(base):
+		return fmt.Errorf("rtapi: make directory: %q is not an absolute path", base)
+	case folder == "" || path.IsAbs(inside) || inside == ".." || strings.HasPrefix(inside, "../"):
+		return fmt.Errorf("rtapi: make directory: %q is not a path inside a folder", folder)
+	}
+	params := []xmlrpcValue{newStringValue("")}
+	for _, argument := range []string{"sh", "-c", makeDirectory, "sh", base, inside} {
+		if err := checkText(argument); err != nil {
+			return fmt.Errorf("rtapi: make directory: %w", err)
+		}
+		params = append(params, newStringValue(argument))
+	}
+	if _, err := r.call(ctx, "execute.throw", params...); err != nil {
+		return fmt.Errorf("rtapi: make directory: %w", err)
+	}
+	return nil
+}
+
 func torrentHashes(ts []*Torrent) ([]string, error) {
 	hashes := make([]string, len(ts))
 	for i, torrent := range ts {
@@ -928,17 +988,23 @@ func (r *Rtorrent) Stop(ts ...*Torrent) error {
 
 // StopContext is Stop with a context.
 func (r *Rtorrent) StopContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, "d.stop", ts)
+	return r.change(ctx, ts, newCall("d.stop"))
 }
 
-// Start takes a *Torrent or more to 'd.start' it/them.
+// notRunning holds for torrents that rTorrent neither runs nor has in line for
+// a check of their data, after which it runs those that are started.
+var notRunning = allOf(zero("d.is_active"), anyOf(zero("d.hashing"), nonZero("d.hashing_failed")))
+
+// Start takes a *Torrent or more to 'd.start' it/them. rTorrent does nothing
+// about one it has down as started, though it can be paused, or closed because
+// its disk filled up, or have failed to start, so those are stopped first.
 func (r *Rtorrent) Start(ts ...*Torrent) error {
 	return r.StartContext(context.Background(), ts...)
 }
 
 // StartContext is Start with a context.
 func (r *Rtorrent) StartContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, "d.start", ts)
+	return r.change(ctx, ts, newCall("branch", notRunning.command, "d.stop="), newCall("d.start"))
 }
 
 // Check takes a *Torrent or more to 'd.check_hash' it/them.
@@ -948,7 +1014,7 @@ func (r *Rtorrent) Check(ts ...*Torrent) error {
 
 // CheckContext is Check with a context.
 func (r *Rtorrent) CheckContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, "d.check_hash", ts)
+	return r.change(ctx, ts, newCall("d.check_hash"))
 }
 
 // Announce has each of ts, if it is active, announce itself to its trackers
@@ -959,7 +1025,7 @@ func (r *Rtorrent) Announce(ts ...*Torrent) error {
 
 // AnnounceContext is Announce with a context.
 func (r *Rtorrent) AnnounceContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, "d.tracker_announce", ts)
+	return r.change(ctx, ts, newCall("d.tracker_announce"))
 }
 
 // DeleteMetadata removes torrent metadata from rTorrent after validating the
@@ -970,7 +1036,7 @@ func (r *Rtorrent) DeleteMetadata(ts ...*Torrent) error {
 
 // DeleteMetadataContext is DeleteMetadata with a context.
 func (r *Rtorrent) DeleteMetadataContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, "d.erase", ts)
+	return r.change(ctx, ts, newCall("d.erase"))
 }
 
 // SetLabel sets the label of torrents, which is d.custom1; an empty label
@@ -983,7 +1049,7 @@ func (r *Rtorrent) SetLabel(label string, ts ...*Torrent) error {
 
 // SetLabelContext is SetLabel with a context.
 func (r *Rtorrent) SetLabelContext(ctx context.Context, label string, ts ...*Torrent) error {
-	return r.change(ctx, "d.custom1.set", ts, newStringValue(label))
+	return r.change(ctx, ts, newCall("d.custom1.set", label))
 }
 
 // SpeedsWithError returns current Down/Up rates and preserves transport and RPC failures.

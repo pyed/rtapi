@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -313,7 +314,7 @@ func TestParseTorrentUsesExactCountersAndCeilingETA(t *testing.T) {
 		"d.size_bytes": intValue(1), "d.completed_bytes": intValue(0),
 		"d.ratio": intValue(1295), "d.up.total": intValue(5_000_000_000), "d.down.total": intValue(6_000_000_000),
 		"d.load_date": intValue(12), "d.message": "implicit message", "d.base_path": stringValue("/remote/path"),
-		"d.is_active": intValue(0), "d.connection_current": stringValue("leech"), "d.complete": intValue(0),
+		"d.is_active": intValue(0), "d.hashing_failed": intValue(0), "d.complete": intValue(0),
 		"d.hashing": intValue(0), "d.custom1": stringValue("label"),
 		"d.directory": stringValue("/remote/dir"), "d.is_multi_file": intValue(1),
 		"d.timestamp.finished": intValue(1700000000), "d.timestamp.started": intValue(1690000000),
@@ -401,7 +402,7 @@ func TestSkippedFilesAreNotLeft(t *testing.T) {
 
 func TestMutationsAcknowledgeResponsesAndFaults(t *testing.T) {
 	torrent := &Torrent{Hash: testHash}
-	for _, method := range []string{"d.stop", "d.start", "d.check_hash", "d.erase"} {
+	for _, method := range []string{"d.stop", "d.check_hash", "d.erase"} {
 		t.Run(method, func(t *testing.T) {
 			client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 				if got := nestedMethod(call); got != method {
@@ -413,8 +414,6 @@ func TestMutationsAcknowledgeResponsesAndFaults(t *testing.T) {
 			switch method {
 			case "d.stop":
 				err = client.Stop(torrent)
-			case "d.start":
-				err = client.Start(torrent)
 			case "d.check_hash":
 				err = client.Check(torrent)
 			case "d.erase":
@@ -429,7 +428,7 @@ func TestMutationsAcknowledgeResponsesAndFaults(t *testing.T) {
 	client := testClient(t, func(_ string, _ xmlrpcMethodCall) string {
 		return arrayResponse(result(intValue(0)), fault(-501, "second torrent rejected"))
 	})
-	err := client.Start(torrent, &Torrent{Hash: strings.Repeat("A", 40)})
+	err := client.Stop(torrent, &Torrent{Hash: strings.Repeat("A", 40)})
 	var rpcFault *XMLRPCFault
 	if !errors.As(err, &rpcFault) || rpcFault.Code != -501 || !strings.Contains(err.Error(), "item 1") {
 		t.Fatalf("expected indexed multicall fault, got %v", err)
@@ -438,7 +437,7 @@ func TestMutationsAcknowledgeResponsesAndFaults(t *testing.T) {
 	truncated := testClient(t, func(_ string, _ xmlrpcMethodCall) string {
 		return arrayResponse(result(intValue(0)))
 	})
-	err = truncated.Start(torrent, &Torrent{Hash: strings.Repeat("A", 40)})
+	err = truncated.Stop(torrent, &Torrent{Hash: strings.Repeat("A", 40)})
 	if err == nil || !strings.Contains(err.Error(), "expected 2 XML-RPC multicall results, got 1") {
 		t.Fatalf("expected truncated multicall error, got %v", err)
 	}
@@ -601,7 +600,7 @@ func torrentValues(name, hash string) map[string]string {
 		"d.size_bytes": intValue(1), "d.completed_bytes": intValue(1),
 		"d.ratio": intValue(0), "d.up.total": intValue(0), "d.down.total": intValue(0),
 		"d.load_date": intValue(1), "d.message": stringValue(""), "d.base_path": stringValue("/remote/" + name),
-		"d.is_active": intValue(0), "d.connection_current": stringValue("leech"), "d.complete": intValue(1),
+		"d.is_active": intValue(0), "d.hashing_failed": intValue(0), "d.complete": intValue(1),
 		"d.hashing": intValue(0), "d.custom1": stringValue(""),
 		"d.directory": stringValue("/remote/" + name), "d.is_multi_file": intValue(1),
 		"d.timestamp.finished": intValue(1700000000), "d.timestamp.started": intValue(1690000000),
@@ -1126,5 +1125,51 @@ func TestSetLabelSetsEachTorrentsCustom1(t *testing.T) {
 	}
 	if err := client.SetLabel("", &Torrent{Hash: testHash}, &Torrent{Hash: other}, &Torrent{Hash: strings.Repeat("C", 40)}); err == nil {
 		t.Fatal("a fault for one torrent was not reported")
+	}
+}
+
+func TestMakeDirectory(t *testing.T) {
+	var asked []string
+	answer := response(intValue(0))
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		asked = []string{call.MethodName}
+		for _, param := range call.Params {
+			asked = append(asked, *param.Value.String)
+		}
+		return answer
+	})
+	// The paths are arguments of a script that never changes, so nothing in
+	// them is run.
+	odd := "$(reboot) `reboot` \"; reboot; 日本"
+	for folder, want := range map[string]string{
+		"tv/new": "tv/new", "./tv//new/": "tv/new", "tv/../films": "films", ".": ".", "..films": "..films", "-p": "-p", odd: odd,
+	} {
+		if err := client.MakeDirectory("/downloads", folder); err != nil {
+			t.Errorf("%q: %v", folder, err)
+		}
+		if want := []string{"execute.throw", "", "sh", "-c", makeDirectory, "sh", "/downloads", want}; !slices.Equal(asked, want) {
+			t.Errorf("%q asked for %q, want %q", folder, asked, want)
+		}
+	}
+	answer = topLevelFault(-503, "Bad return code.")
+	if err := client.MakeDirectory("/downloads", "tv"); err == nil || !strings.Contains(err.Error(), "Bad return code.") {
+		t.Errorf("a folder that could not be made: %v", err)
+	}
+
+	asked = nil
+	for _, test := range []struct {
+		base, folder string
+		unsafe       bool
+	}{
+		{"", "tv", false}, {"downloads", "tv", false}, {"/downloads", "", false}, {"/downloads", "/etc", false},
+		{"/downloads", "..", false}, {"/downloads", "../etc", false}, {"/downloads", "tv/../../etc", false},
+		{"/downloads", "tv\nnew", true}, {"/downloads", "tv\xff", true}, {"/down\x00loads", "tv", true},
+	} {
+		if err := client.MakeDirectory(test.base, test.folder); err == nil || errors.Is(err, ErrCommandArgument) != test.unsafe {
+			t.Errorf("MakeDirectory(%q, %q) = %v", test.base, test.folder, err)
+		}
+	}
+	if asked != nil {
+		t.Errorf("asked for %q", asked)
 	}
 }

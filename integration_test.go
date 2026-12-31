@@ -65,6 +65,18 @@ func testTorrent(info map[string]any, announce string) ([]byte, string) {
 	return bencode(metainfo), strings.ToUpper(hex.EncodeToString(sum[:]))
 }
 
+// dataTorrent is testTorrent for a file of data that rTorrent can check.
+func dataTorrent(name string, data []byte) ([]byte, string) {
+	var sums strings.Builder
+	for piece := range slices.Chunk(data, 16384) {
+		sum := sha1.Sum(piece)
+		sums.Write(sum[:])
+	}
+	info := map[string]any{"name": name, "length": len(data), "piece length": 16384, "pieces": sums.String()}
+	sum := sha1.Sum(bencode(info))
+	return bencode(map[string]any{"info": info, "announce": "http://" + name + ".invalid/announce"}), strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
 // TestIntegrationAgainstRTorrent runs the client against a real rTorrent,
 // whose SCGI address RTAPI_TEST_RTORRENT gives; CI starts one. It loads two
 // stopped torrents, uses every call, and removes them again.
@@ -189,6 +201,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	}
 	checkTrackerless(t, rt)
 	checkConditions(t, rt, address)
+	checkStart(t, rt)
 	loadLarge(t, rt)
 	all, err := rt.TorrentsContext(ctx)
 	if err != nil {
@@ -324,22 +337,12 @@ func checkConditions(t *testing.T, rt *Rtorrent, address string) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	data := bytes.Repeat([]byte("rtapi"), 4000)
-	pieces := func(data []byte) string {
-		var sums strings.Builder
-		for ; len(data) > 0; data = data[min(len(data), 16384):] {
-			sum := sha1.Sum(data[:min(len(data), 16384)])
-			sums.Write(sum[:])
-		}
-		return sums.String()
-	}
 	load := func(name string, start bool) string {
-		info := map[string]any{"name": name, "length": len(data), "piece length": 16384, "pieces": pieces(data)}
-		sum := sha1.Sum(bencode(info))
-		torrent := bencode(map[string]any{"info": info, "announce": "http://" + name + ".invalid/announce"})
+		torrent, hash := dataTorrent(name, data)
 		if err := rt.DownloadRawContext(ctx, torrent, &DotTorrentWithOptions{Stopped: !start, Dir: dir}); err != nil {
 			t.Fatal(err)
 		}
-		return strings.ToUpper(hex.EncodeToString(sum[:]))
+		return hash
 	}
 	if err := os.WriteFile(path.Join(dir, "complete"), data, 0o600); err != nil {
 		t.Fatal(err)
@@ -355,7 +358,7 @@ func checkConditions(t *testing.T, rt *Rtorrent, address string) {
 	for _, hash := range []string{complete, missing} {
 		waitStarted(t, rt, hash)
 	}
-	if err := rt.change(ctx, "d.message.set", Torrents{{Hash: stopped}}, newStringValue("Tracker: [refused, \"twice\"]")); err != nil {
+	if err := rt.change(ctx, Torrents{{Hash: stopped}}, newCall("d.message.set", "Tracker: [refused, \"twice\"]")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -422,6 +425,121 @@ func checkConditions(t *testing.T, rt *Rtorrent, address string) {
 			}
 		}
 	}
+}
+
+// checkStart checks that Start starts what rTorrent has down as started and
+// does not run: a torrent that is paused, one loaded into a folder whose parent
+// is missing, once that is made, one closed because its disk is nearly full,
+// and one whose data went missing.
+func checkStart(t *testing.T, rt *Rtorrent) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("start"), 4000)
+	load := func(name, dir string) string {
+		torrent, hash := dataTorrent(name, data)
+		if err := rt.DownloadRawContext(ctx, torrent, &DotTorrentWithOptions{Dir: dir}); err != nil {
+			t.Fatal(err)
+		}
+		waitLoaded(t, rt, hash)
+		return hash
+	}
+	// settled returns a torrent once rTorrent has checked its data.
+	settled := func(hash string) *Torrent {
+		t.Helper()
+		for range 100 {
+			torrent, err := rt.GetTorrentContext(ctx, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if torrent.State != Hashing {
+				return torrent
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("rTorrent does not get done checking %s", hash)
+		return nil
+	}
+	do := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	started := func(what, hash string) {
+		t.Helper()
+		do("start "+what, rt.StartContext(ctx, &Torrent{Hash: hash}))
+		if torrent := settled(hash); !torrent.Active || torrent.State == Stopped || torrent.State == Complete {
+			t.Errorf("%s does not start: %+v", what, torrent)
+		}
+	}
+
+	file := path.Join(dir, "kept")
+	do("write", os.WriteFile(file, data, 0o600))
+	kept, lost := load("kept", dir), load("lost", path.Join(dir, "not", "there"))
+	defer func() {
+		if err := rt.DeleteMetadataContext(ctx, &Torrent{Hash: kept}, &Torrent{Hash: lost}); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if torrent := settled(kept); !torrent.Active || torrent.Percent != "100%" {
+		t.Errorf("a torrent whose data is there: %+v", torrent)
+	}
+	do("pause", rt.change(ctx, Torrents{{Hash: kept}}, newCall("d.pause")))
+	if torrent := settled(kept); torrent.Active || torrent.State != Complete {
+		t.Errorf("a paused torrent: %+v", torrent)
+	}
+	do("d.start", rt.change(ctx, Torrents{{Hash: kept}}, newCall("d.start")))
+	t.Logf("a paused torrent runs after d.start: %v", settled(kept).Active)
+	started("a paused torrent", kept)
+
+	if torrent := settled(lost); torrent.Active || torrent.Started != 0 {
+		t.Errorf("a torrent whose folder rTorrent cannot make: %+v", torrent)
+	} else {
+		t.Logf("a torrent whose folder rTorrent cannot make is %s, with the message %q", torrent.State, torrent.Message)
+	}
+	if err := rt.MakeDirectoryContext(ctx, path.Join(dir, "missing"), "folder"); err == nil {
+		t.Error("made a folder in one that is not there")
+	}
+	odd := "-p $(touch run) `touch run` \"quoted\" 'single' * ünï"
+	do("make an odd folder", rt.MakeDirectoryContext(ctx, dir, odd))
+	do("make its folder", rt.MakeDirectoryContext(ctx, dir, "not/there"))
+	do("make it again", rt.MakeDirectoryContext(ctx, dir, "not/there"))
+	var made []string
+	entries, err := os.ReadDir(dir)
+	do("read", err)
+	for _, entry := range entries {
+		made = append(made, entry.Name())
+	}
+	if !slices.Equal(made, []string{odd, "kept", "not"}) {
+		t.Errorf("the folder holds %q", made)
+	}
+	started("a torrent whose folder was made", lost)
+
+	// As the schedule in rTorrent's example configuration does.
+	_, err = rt.call(ctx, "close_low_diskspace", newStringValue(""), newIntValue(1<<60))
+	do("close_low_diskspace", err)
+	if torrent := settled(lost); torrent.Active || torrent.State != Error {
+		t.Errorf("a torrent whose disk is nearly full: %+v", torrent)
+	} else {
+		t.Logf("a torrent whose disk is nearly full has the message %q", torrent.Message)
+	}
+	started("a torrent whose disk was nearly full", lost)
+
+	do("remove", os.Remove(file))
+	do("check", rt.CheckContext(ctx, &Torrent{Hash: kept}))
+	if torrent := settled(kept); torrent.Active || torrent.State != Error || torrent.Percent == "100%" {
+		t.Errorf("a torrent whose data is gone: %+v", torrent)
+	} else {
+		t.Logf("a torrent whose data is gone has the message %q", torrent.Message)
+	}
+	do("write", os.WriteFile(file, data, 0o600))
+	do("check", rt.CheckContext(ctx, &Torrent{Hash: kept}))
+	if torrent := settled(kept); torrent.Active || torrent.State != Complete || torrent.Percent != "100%" {
+		t.Errorf("a torrent whose data is back: %+v", torrent)
+	}
+	started("a torrent whose data is back", kept)
 }
 
 // loadLarge loads a .torrent file too large for xmlrpc-c's default request

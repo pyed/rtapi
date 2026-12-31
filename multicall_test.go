@@ -180,10 +180,10 @@ func TestBatchErrorNamesEachTorrentThatFailed(t *testing.T) {
 		}
 		return result(intValue(0))
 	})
-	err := client.Start(torrents...)
+	err := client.Check(torrents...)
 	var batch *BatchError
 	if !errors.As(err, &batch) {
-		t.Fatalf("Start = %v, want a *BatchError", err)
+		t.Fatalf("Check = %v, want a *BatchError", err)
 	}
 	if len(batch.Failed) != 2 || len(batch.Unconfirmed) != 0 || len(log.seen()) != 2 {
 		t.Fatalf("Failed = %v, Unconfirmed = %d, after %d requests", batch.Failed, len(batch.Unconfirmed), len(log.seen()))
@@ -199,16 +199,79 @@ func TestBatchErrorNamesEachTorrentThatFailed(t *testing.T) {
 	if !errors.As(err, &fault) || fault.Code != -503 || errors.Is(err, ErrNotFound) {
 		t.Errorf("err = %v, want the first failure", err)
 	}
-	for _, text := range []string{"d.start", "item 3", "refused", "(and 1 more torrents)"} {
+	for _, text := range []string{"d.check_hash", "item 3", "refused", "(and 1 more torrents)"} {
 		if !strings.Contains(err.Error(), text) {
 			t.Errorf("err = %q, without %q", err, text)
 		}
 	}
-	if err := client.Start(torrents[0]); err != nil {
-		t.Errorf("Start of a torrent that works = %v", err)
+	if err := client.Check(torrents[0]); err != nil {
+		t.Errorf("Check of a torrent that works = %v", err)
 	}
-	if err := client.Start(torrents[3]); err == nil || strings.Contains(err.Error(), "more torrents") {
-		t.Errorf("Start of the refused torrent = %v", err)
+	if err := client.Check(torrents[3]); err == nil || strings.Contains(err.Error(), "more torrents") {
+		t.Errorf("Check of the refused torrent = %v", err)
+	}
+}
+
+// rTorrent ignores d.start for a torrent it has down as started, so Start has
+// it stopped first if it does not run, and only d.start says how that went.
+func TestStartStopsWhatDoesNotRunFirst(t *testing.T) {
+	torrents := manyTorrents(1000) // two calls each, in several requests
+	var log multicallLog
+	client := log.client(t, func(request int, call nestedCall) string {
+		switch {
+		case call.method == "branch" && call.params[0] == benchHash(1):
+			return fault(-503, "no branch")
+		case call.method == "d.start" && call.params[0] == benchHash(2):
+			return fault(-503, "no start")
+		}
+		return result(intValue(0))
+	})
+	err := client.Start(torrents...)
+	var batch *BatchError
+	if !errors.As(err, &batch) || len(batch.Failed) != 1 || len(batch.Unconfirmed) != 0 || !strings.Contains(fmt.Sprint(batch.Failed[benchHash(2)]), "no start") {
+		t.Fatalf("Start = %v, want only the third torrent's failure", err)
+	}
+	if !strings.HasPrefix(err.Error(), "rtapi: d.start: ") {
+		t.Errorf("err = %q", err)
+	}
+	calls := slices.Concat(log.seen()...)
+	if len(calls) != 2*len(torrents) || len(log.seen()) < 2 {
+		t.Fatalf("%d calls in %d requests", len(calls), len(log.seen()))
+	}
+	for i, torrent := range torrents {
+		first, second := calls[2*i], calls[2*i+1]
+		if first.method != "branch" || !slices.Equal(first.params, []string{torrent.Hash, notRunning.command, "d.stop="}) ||
+			second.method != "d.start" || !slices.Equal(second.params, []string{torrent.Hash}) {
+			t.Fatalf("torrent %d was started with %v and %v", i, first, second)
+		}
+	}
+	const command = `and={not=$d.is_active=,"or={not=$d.hashing=,d.hashing_failed=}"}`
+	if notRunning.command != command {
+		t.Errorf("the condition is %s, want %s", notRunning.command, command)
+	}
+
+	// A torrent between two requests, of which the second fails, may have been
+	// stopped and not started. How long the first hash is moves where the first
+	// request ends.
+	split := false
+	for length := 40; length < 1000 && !split; length += 40 {
+		torrents[0].Hash = strings.Repeat("F", length)
+		var cut multicallLog
+		client = cut.client(t, func(request int, call nestedCall) string {
+			if request == 1 {
+				return ""
+			}
+			return result(intValue(0))
+		})
+		err = client.Start(torrents...)
+		first := len(cut.seen()[0])
+		split = first%2 != 0
+		if !errors.As(err, &batch) || !slices.Equal(batch.Unconfirmed, hashesOf(torrents[first/2:])) {
+			t.Errorf("Start = %v, with %d unconfirmed after %d calls", err, len(batch.Unconfirmed), first)
+		}
+	}
+	if !split {
+		t.Error("no request ended between a torrent's calls")
 	}
 }
 

@@ -78,10 +78,10 @@ func TestIntegrationLargeLibrary(t *testing.T) {
 	for i := 0; i < count; i += 50 {
 		some = append(some, library[i])
 	}
-	if err := rt.change(context.Background(), "d.message.set", some, newStringValue("Tracker: [Timeout was reached]")); err != nil {
+	if err := rt.change(context.Background(), some, newCall("d.message.set", "Tracker: [Timeout was reached]")); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.change(context.Background(), "d.open", library); err != nil {
+	if err := rt.change(context.Background(), library, newCall("d.open")); err != nil {
 		t.Logf("opening them: %v", err)
 	}
 

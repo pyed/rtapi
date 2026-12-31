@@ -2,6 +2,7 @@ package rtapi
 
 import (
 	"bytes"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -317,7 +318,7 @@ func TestListAsksOnlyForItsFields(t *testing.T) {
 	}
 	full := list(0)
 	if want := (Torrent{Name: "one", Hash: testHash, DownRate: 1, UpRate: 2, Size: 40000, Completed: 10000, Percent: "25.0%", ETA: 16384, Ratio: 1.5,
-		Age: 1, UpTotal: 3, DownTotal: 4, State: Error, Message: "Tracker: [x]", Path: "/remote/one", Label: "label", Directory: "/remote/one",
+		Age: 1, UpTotal: 3, DownTotal: 4, State: Error, Active: true, Message: "Tracker: [x]", Path: "/remote/one", Label: "label", Directory: "/remote/one",
 		MultiFile: true, Finished: 1700000000, Started: 1690000000, Private: true, TrackerCount: 1, Left: 16384}); full != want {
 		t.Fatalf("List = %+v\nwant %+v", full, want)
 	}
@@ -334,8 +335,8 @@ func TestListAsksOnlyForItsFields(t *testing.T) {
 	}
 	check(FieldHash, "", Torrent{})
 	check(FieldName, " d.name", Torrent{Name: full.Name})
-	check(FieldState, " d.message d.is_active d.connection_current d.hashing d.complete d.wanted_chunks",
-		Torrent{State: full.State, Message: full.Message, Partial: full.Partial})
+	check(FieldState, " d.message d.is_active d.hashing d.hashing_failed d.complete d.wanted_chunks",
+		Torrent{State: full.State, Active: true, Message: full.Message, Partial: full.Partial})
 	check(FieldSize, " d.size_bytes d.completed_bytes d.complete d.wanted_chunks d.chunk_size",
 		Torrent{Size: full.Size, Completed: full.Completed, Percent: full.Percent, Left: full.Left})
 	check(FieldSpeed, " d.down.rate d.up.rate", Torrent{DownRate: full.DownRate, UpRate: full.UpRate})
@@ -638,5 +639,70 @@ func TestFreeDiskSpacesAskForEachTorrentInOneRequest(t *testing.T) {
 	}
 	if _, err := client.FreeDiskSpaces(" "); err == nil {
 		t.Fatal("an empty hash was accepted")
+	}
+}
+
+// What rTorrent's flags and its message make a torrent's state.
+func TestStates(t *testing.T) {
+	const (
+		timeout = "Tracker: [Timeout was reached]"
+		full    = "Low diskspace."
+		gone    = "Download registered as completed, but hash check returned unfinished chunks."
+		bad     = `Hash check on download completion found bad chunks, consider using "safe_sync".`
+		resume  = "Could not resume download: Could not create directory '/downloads/a/b': No such file or directory"
+	)
+	for _, test := range []struct {
+		active, hashing, failed, complete uint64
+		message, want                     string
+	}{
+		{1, 0, 0, 0, "", Leeching},
+		{1, 0, 0, 1, "", Seeding},
+		{1, 0, 0, 0, timeout, Error},
+		{1, 0, 0, 1, timeout, Error},
+		{1, 0, 0, 0, full, Error}, // until its tracker answers
+		{1, 0, 1, 0, "", Leeching},
+		{0, 0, 0, 0, "", Stopped},
+		{0, 0, 0, 1, "", Complete},
+		{0, 0, 0, 0, timeout, Stopped},
+		{0, 0, 0, 1, timeout, Complete},
+		{0, 1, 0, 0, "", Hashing},
+		{0, 3, 0, 1, "", Hashing},
+		{0, 2, 0, 1, timeout, Hashing},
+		{0, 2, 0, 0, gone, Hashing}, // checked again
+		{0, 0, 1, 0, full, Error},
+		{0, 0, 1, 0, timeout, Error}, // what a tracker said to the stop is what is left
+		{0, 0, 1, 0, "", Error},
+		{0, 2, 1, 0, "", Error}, // its data could not be checked
+		{0, 0, 0, 0, gone, Error},
+		{0, 0, 0, 0, bad, Error},
+		{0, 0, 0, 1, gone, Complete}, // which a later check found
+		{0, 0, 0, 1, bad, Complete},
+		{0, 0, 0, 0, resume, Error},
+		{0, 0, 0, 1, resume, Error},
+	} {
+		values := torrentValues("x", testHash)
+		values["d.is_active"], values["d.hashing"], values["d.hashing_failed"] = intValue(test.active), intValue(test.hashing), intValue(test.failed)
+		values["d.complete"], values["d.message"] = intValue(test.complete), stringValue(test.message)
+		client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+			return arrayResponse(rowOf(values, requestedGetters(call)))
+		})
+		torrents, err := client.List(ListOptions{Fields: FieldState})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := torrents[0]; got.State != test.want || got.Active != (test.active == 1) {
+			t.Errorf("%+v is %s, active %v", test, got.State, got.Active)
+		}
+		// Every torrent that is an error is among those that may be.
+		mayHaveError := MayHaveError.holds(func(getter string) *xmlrpcValue {
+			var value xmlrpcValue
+			if err := xml.Unmarshal([]byte("<value>"+values[getter]+"</value>"), &value); err != nil {
+				t.Fatal(err)
+			}
+			return &value
+		})
+		if test.want == Error && !mayHaveError {
+			t.Errorf("%+v is not among those that may have an error", test)
+		}
 	}
 }

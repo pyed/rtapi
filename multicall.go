@@ -35,12 +35,11 @@ func newCall(method string, params ...string) methodCall {
 	return methodCall{method, values}
 }
 
-// callEach is a call of method for each of hashes, with params after the hash.
-func callEach(method string, hashes []string, params ...xmlrpcValue) []methodCall {
+// callEach is a call of method for each of hashes.
+func callEach(method string, hashes []string) []methodCall {
 	calls := make([]methodCall, len(hashes))
 	for i, hash := range hashes {
-		values := make([]xmlrpcValue, 0, 1+len(params))
-		calls[i] = methodCall{method, append(append(values, newStringValue(hash)), params...)}
+		calls[i] = newCall(method, hash)
 	}
 	return calls
 }
@@ -180,27 +179,37 @@ func (e *BatchError) Error() string {
 
 func (e *BatchError) Unwrap() error { return e.Err }
 
-// change calls method on each of ts, with params after its hash, and returns a
-// *BatchError unless rTorrent acknowledged every call.
-func (r *Rtorrent) change(ctx context.Context, method string, ts []*Torrent, params ...xmlrpcValue) error {
+// change makes calls on each of ts, with its hash before their params, and
+// returns a *BatchError unless rTorrent acknowledged the last of them for every
+// torrent. Those before the last make way for it, and may fail.
+func (r *Rtorrent) change(ctx context.Context, ts []*Torrent, calls ...methodCall) error {
 	hashes, err := torrentHashes(ts)
 	if err != nil || len(hashes) == 0 {
 		return err
 	}
-	answers, err := r.multicall(ctx, callEach(method, hashes, params...))
-	batch := &BatchError{Err: err, Failed: make(map[string]error), Unconfirmed: hashes[len(answers):]}
-	for i, answer := range answers {
-		if answer.err == nil {
+	all := make([]methodCall, 0, len(hashes)*len(calls))
+	for _, hash := range hashes {
+		for _, call := range calls {
+			params := append([]xmlrpcValue{newStringValue(hash)}, call.params...)
+			all = append(all, methodCall{call.method, params})
+		}
+	}
+	answers, err := r.multicall(ctx, all)
+	answered := len(answers) / len(calls)
+	batch := &BatchError{Err: err, Failed: make(map[string]error), Unconfirmed: hashes[answered:]}
+	for i, hash := range hashes[:answered] {
+		err := answers[(i+1)*len(calls)-1].err
+		if err == nil {
 			continue
 		}
-		batch.Failed[hashes[i]] = answer.err
+		batch.Failed[hash] = err
 		if batch.Err == nil {
-			batch.Err = answer.err
+			batch.Err = err
 		}
 	}
 	if batch.Err == nil {
 		return nil
 	}
-	batch.Err = fmt.Errorf("rtapi: %s: %w", method, batch.Err)
+	batch.Err = fmt.Errorf("rtapi: %s: %w", calls[len(calls)-1].method, batch.Err)
 	return batch
 }

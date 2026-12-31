@@ -111,7 +111,8 @@ stay within the 512 KiB rTorrent accepts by default.
   wherever less will do. `List` returns what its `ListOptions` say: `Fields`
   names the parts of each torrent to ask for, such as
   `rtapi.FieldName | rtapi.FieldState`, and `Where` has rTorrent choose the
-  torrents: those with a message (`HasMessage`), that download
+  torrents: those with a message (`HasMessage`), that may be in the state
+  `Error` (`MayHaveError`), that download
   (`IsDownloading`), upload or download right now (`IsTransferring`), have
   their data checked (`IsChecking`), are started or not (`IsActive`,
   `IsInactive`), or finished lately (`FinishedSince`). rTorrent 0.9.6 cannot
@@ -136,6 +137,17 @@ stay within the 512 KiB rTorrent accepts by default.
   guide to when a torrent was added. `Torrent.Added` is `Started`, or `Age`
   for a torrent that never started, and `ByAdded` sorts by it; `ByAge`
   orders torrents by the time they were loaded.
+- `Torrent.State` is `Error` for a torrent that runs and has a `Message`, as
+  when its tracker does not answer, and for one that rTorrent stopped because
+  its disk filled up or data it had is gone. `Torrent.Active` says whether
+  rTorrent runs it.
+- rTorrent ignores being told to start a torrent it has down as started, though
+  that can be paused, or closed for want of disk space. `Start` stops those
+  first, so it starts them too.
+- rTorrent makes only the last folder of a torrent's directory. With more of it
+  missing, the torrent does not start, and rTorrent does not say why: it is
+  `Stopped`, with `Started` still 0. `MakeDirectory` makes the folders, and
+  `Start` then starts it.
 - `Torrent.TrackerCount` is how many trackers a torrent lists. `Message` is
   what the last tracker to answer said, which need not be the first.
   `Tracker` is the first tracker's address. Of an address that does not parse,

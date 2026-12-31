@@ -26,6 +26,9 @@ var (
 	// HasMessage holds for torrents with a Message, such as what their tracker
 	// said when it refused them.
 	HasMessage = nonZero("d.message")
+	// MayHaveError holds for every torrent whose State is Error, and for a few
+	// others: a torrent that is stopped keeps what its tracker said last.
+	MayHaveError = anyOf(HasMessage, nonZero("d.hashing_failed"))
 	// IsDownloading holds for active torrents that lack some of what they are
 	// to download, whatever their Message.
 	IsDownloading = allOf(nonZero("d.wanted_chunks"), nonZero("d.is_active"))

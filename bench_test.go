@@ -34,7 +34,7 @@ func benchRows(n int, fields []torrentField) string {
 			"d.size_bytes": intValue(4_700_000_000), "d.completed_bytes": intValue(4_700_000_000),
 			"d.ratio": intValue(1534), "d.up.total": intValue(7_209_800_000), "d.down.total": intValue(4_700_000_000),
 			"d.load_date": intValue(1700000000 + uint64(i)), "d.message": stringValue(""), "d.base_path": stringValue(dir),
-			"d.is_active": intValue(1), "d.connection_current": stringValue("seed"), "d.complete": intValue(1),
+			"d.is_active": intValue(1), "d.hashing_failed": intValue(0), "d.complete": intValue(1),
 			"d.hashing": intValue(0), "d.custom1": stringValue("linux"),
 			"d.directory": stringValue(dir), "d.is_multi_file": intValue(1),
 			"d.timestamp.finished": intValue(1700003600 + uint64(i)), "d.timestamp.started": intValue(1600000000 + uint64(i)),
