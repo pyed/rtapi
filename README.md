@@ -112,11 +112,11 @@ stay within the 512 KiB rTorrent accepts by default.
   names the parts of each torrent to ask for, such as
   `rtapi.FieldName | rtapi.FieldState`, and `Where` has rTorrent choose the
   torrents: those with a message (`HasMessage`), that may be in the state
-  `Error` (`MayHaveError`), that download
-  (`IsDownloading`), upload or download right now (`IsTransferring`), have
-  their data checked (`IsChecking`), are started or not (`IsActive`,
-  `IsInactive`), or finished lately (`FinishedSince`). rTorrent 0.9.6 cannot
-  choose, so there `List` asks for every torrent and chooses itself.
+  `Error` (`MayHaveError`), that download (`IsDownloading`), upload or download
+  right now (`IsTransferring`), have their data checked (`IsChecking`), run or
+  not (`IsActive`, `IsInactive`), or finished lately (`FinishedSince`).
+  rTorrent 0.9.6 cannot choose, so there `List` asks for every torrent and
+  chooses itself.
 - `List` leaves out the trackers unless `ListOptions.Trackers` is set, and
   `Trackers` fills them in later for the torrents that need them.
 - `Count` says how many torrents there are, and `Hashes` which. `Transfers`
@@ -161,6 +161,9 @@ stay within the 512 KiB rTorrent accepts by default.
   them; rtapi passes labels through as they are.
 - `Files` lists a torrent's files, and `SetFilePriorities` skips or prioritizes
   them by index (`FileSkip`, `FileNormal`, `FileHigh`).
+- `Stats` has rTorrent's totals and settings: among them its process ID, the
+  directory where it keeps its torrents across restarts (`Session`), and what
+  its clock says (`Time`), which torrents' times are by.
 - `GlobalLimits` and `SetGlobalLimits` read and set the global download and
   upload rate limits, in bytes per second; zero means unlimited.
 - `FreeDiskSpace` reports the free space on the filesystem holding a torrent,
@@ -201,13 +204,16 @@ v1.5.0 makes calls on more than 2,000 torrents work with rTorrent's default
 request limit, and lists with malformed tracker addresses. `ErrNotFound` works
 with rTorrent 0.10 and later, too, which word that fault differently, and a
 torrent without a tracker no longer makes `GetTorrent`, `Torrents`, and
-`Trackers` fail. It adds
-`BatchError`, `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`,
-`ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
-`Transfer.Started`, and `Torrent`'s `DownTotal`, `Left`, `Partial`, `Peers`,
-and `Seeds`. `ETA` no longer counts skipped files. Lists use less than half the
-memory, and the trackers of a large library come in one request that takes
-rTorrent a fraction of the time. `scgi://` and `unix://` addresses work.
+`Trackers` fail. `Start` also starts torrents that are paused, that rTorrent
+closed, or that failed to start before, and torrents rTorrent stopped for an
+error are in the state `Error`. It adds `BatchError`, `ErrRequestTooLarge` and
+`SetRequestLimit`, `Announce`, `MakeDirectory`, `ListOptions.Fields` and
+`ListOptions.Where`, `Count`, `GetTorrents`, `Transfer.Started`,
+`Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`, `DownTotal`,
+`Left`, `Partial`, `Peers`, and `Seeds`. `ETA` no longer counts skipped files.
+Lists use less than half the memory, and the trackers of a large library come
+in one request that takes rTorrent a fraction of the time. `scgi://` and
+`unix://` addresses work.
 
 Upgrading from v0:
 

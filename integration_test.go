@@ -257,8 +257,8 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if err := rt.SetGlobalLimitsContext(ctx, down, up); err != nil {
 		t.Fatal(err)
 	}
-	if stats, err := rt.StatsContext(ctx); err != nil || stats.PID <= 0 {
-		t.Errorf("Stats = %+v, %v; want rTorrent's process ID", stats, err)
+	if stats, err := rt.StatsContext(ctx); err != nil || stats.PID <= 0 || !strings.HasSuffix(stats.Session, "/session/") || time.Since(stats.Time).Abs() > time.Minute {
+		t.Errorf("Stats = %+v, %v; want rTorrent's process ID, session directory, and time", stats, err)
 	}
 	if _, _, err := rt.SpeedsContext(ctx); err != nil {
 		t.Error(err)

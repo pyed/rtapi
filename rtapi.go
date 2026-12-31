@@ -1102,6 +1102,12 @@ type Stats struct {
 	Port, Directory                              string
 	// PID is rTorrent's process ID, which changes when rTorrent restarts.
 	PID int
+	// Session is the directory where rTorrent keeps its torrents across
+	// restarts, or "" when it has none and forgets them.
+	Session string
+	// Time is what rTorrent's clock says, to the second. The times of torrents
+	// are by it.
+	Time time.Time
 }
 
 // Stats returns aggregate rTorrent information.
@@ -1112,7 +1118,7 @@ func (r *Rtorrent) Stats() (*Stats, error) {
 // StatsContext is Stats with a context.
 func (r *Rtorrent) StatsContext(ctx context.Context) (*Stats, error) {
 	st := new(Stats)
-	var port, pid uint64
+	var port, pid, now uint64
 	err := r.get(ctx, []methodCall{
 		newCall("throttle.up.max", "", ""),
 		newCall("throttle.down.max", "", ""),
@@ -1121,11 +1127,13 @@ func (r *Rtorrent) StatsContext(ctx context.Context) (*Stats, error) {
 		newCall("network.listen.port"),
 		newCall("directory.default"),
 		newCall("system.pid"),
-	}, &st.ThrottleUp, &st.ThrottleDown, &st.TotalUp, &st.TotalDown, &port, &st.Directory, &pid)
+		newCall("session.path"),
+		newCall("system.time_seconds"),
+	}, &st.ThrottleUp, &st.ThrottleDown, &st.TotalUp, &st.TotalDown, &port, &st.Directory, &pid, &st.Session, &now)
 	if err != nil {
 		return nil, fmt.Errorf("rtapi: get stats: %w", err)
 	}
-	st.Port, st.PID = strconv.FormatUint(port, 10), int(pid)
+	st.Port, st.PID, st.Time = strconv.FormatUint(port, 10), int(pid), time.Unix(int64(now), 0)
 	return st, nil
 }
 

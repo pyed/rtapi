@@ -1081,6 +1081,8 @@ func TestStatsReadsEachValueFromItsCall(t *testing.T) {
 		"network.listen.port":        intValue(51413),
 		"directory.default":          stringValue("/downloads"),
 		"system.pid":                 intValue(4242),
+		"session.path":               stringValue("/session/"),
+		"system.time_seconds":        intValue(1798700000),
 	}
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		var results []string
@@ -1098,7 +1100,8 @@ func TestStatsReadsEachValueFromItsCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Stats{ThrottleUp: 1 << 20, ThrottleDown: 2 << 20, TotalUp: 3 << 30, TotalDown: 4 << 30, Port: "51413", Directory: "/downloads", PID: 4242}
+	want := Stats{ThrottleUp: 1 << 20, ThrottleDown: 2 << 20, TotalUp: 3 << 30, TotalDown: 4 << 30, Port: "51413", Directory: "/downloads", PID: 4242,
+		Session: "/session/", Time: time.Unix(1798700000, 0)}
 	if *stats != want {
 		t.Fatalf("Stats = %+v, want %+v", *stats, want)
 	}
