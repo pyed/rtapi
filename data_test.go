@@ -642,6 +642,8 @@ func TestMoveDataWithoutAnAnswer(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "from ") {
 		t.Errorf("the error is %v", err)
 	}
+	h.mu.Lock() // no answer says that it is done
+	defer h.mu.Unlock()
 	if got := h.files(); got != "in/ out/film/a.mkv=film" || h.torrents[testHash].saved != h.root+"/out/film" {
 		t.Errorf("files are %s, and rTorrent has the torrent in %s", got, h.torrents[testHash].saved)
 	}
