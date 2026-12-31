@@ -453,7 +453,7 @@ func TestTrackersOfManyTorrentsComeInOneList(t *testing.T) {
 			client.MaxResponseSize = 1 << 20
 			torrents := make(Torrents, test.ask)
 			for i := range torrents {
-				torrents[i] = &Torrent{Hash: benchHash(test.ask - 1 - i), TrackerCount: test.each}
+				torrents[i] = &Torrent{Hash: benchHash(test.ask - 1 - i), TrackerCount: test.each, Tracker: trackerURL("http://before.invalid")}
 			}
 			if err := client.Trackers(torrents); err != nil {
 				t.Fatal(err)

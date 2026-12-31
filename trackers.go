@@ -613,10 +613,8 @@ func (r *Rtorrent) switchTrackers(ctx context.Context, changes []*replacement, f
 		calls = nil
 		var of, left []*replacement // whose each call is, and those not done yet
 		for i, change := range changes {
+			// Of a torrent that is gone, this has none, and the first step fails.
 			trackers, err := readTrackers(answers[i])
-			if answers[i].err != nil {
-				err = answers[i].err // also that the torrent is gone
-			}
 			if err != nil {
 				failed[change.hash] = err
 				continue
@@ -632,8 +630,8 @@ func (r *Rtorrent) switchTrackers(ctx context.Context, changes []*replacement, f
 			left = append(left, change)
 		}
 		if changes = left; len(calls) == 0 {
-			if len(left) > 0 && !sleep(ctx, pause) {
-				return ctx.Err()
+			if len(left) > 0 {
+				sleep(ctx, pause) // the next request fails when ctx has ended
 			}
 			pause *= 2
 			continue
@@ -825,7 +823,7 @@ func parseBencode(data []byte, depth int) (value any, rest []byte, err error) {
 	switch {
 	case err != nil:
 		return nil, nil, errBroken
-	case length > uint64(len(rest)) || len(digits) == len(data):
+	case length > uint64(len(rest)):
 		return nil, nil, errCutShort
 	}
 	return string(rest[:length]), rest[length:], nil

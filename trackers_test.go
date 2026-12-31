@@ -114,6 +114,27 @@ func TestGetTrackers(t *testing.T) {
 	}
 }
 
+// One torrent that is gone since it was listed does not hide the others.
+func TestTrackersOfATorrentThatIsGone(t *testing.T) {
+	for _, words := range missingFaults {
+		client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+			var answers []string
+			for _, nested := range nestedCalls(call) {
+				if nested.params[0] == testHash {
+					answers = append(answers, result(tableOf(nested.params[2:], Tracker{Address: "http://one.invalid"}, Tracker{Address: "http://two.invalid", Enabled: true})))
+				} else {
+					answers = append(answers, fault(words.code, words.torrent))
+				}
+			}
+			return arrayResponse(answers...)
+		})
+		gone, there := &Torrent{Hash: otherHash, TrackerCount: 2, Tracker: trackerURL("http://before")}, &Torrent{Hash: testHash, TrackerCount: 2}
+		if err := client.Trackers(Torrents{gone, there}); err != nil || gone.Tracker != nil || there.Tracker == nil || there.Tracker.Host != "two.invalid" || there.TrackerCount != 1 {
+			t.Errorf("Trackers = %v, with %v and %v, one of %d", err, gone.Tracker, there.Tracker, there.TrackerCount)
+		}
+	}
+}
+
 // A torrent goes by its first tracker that is enabled.
 func TestTheTrackerATorrentGoesBy(t *testing.T) {
 	on, off := func(name string) Tracker { return Tracker{Address: "http://" + name, Enabled: true} }, func(name string) Tracker { return Tracker{Address: "http://" + name} }
@@ -282,7 +303,7 @@ func TestReplaceTrackers(t *testing.T) {
 	// nothing when there is a list.
 	several := b.load("B", map[string]any{"announce-list": []any{
 		[]any{"udp://first.invalid", " " + oldTracker + "\n"}, []any{"http://old.invalid:80/s3cret/announce?more", "http://old.invalid:81/"}, []any{"http://last.invalid"}}},
-		on("udp://first.invalid", 0), on(oldTracker, 0), on("http://old.invalid:80/s3cret/announce?more", 1), on("http://old.invalid:81/", 1), on("http://last.invalid", 40), on("dht://", 41))
+		on("udp://first.invalid", 0), on(oldTracker, 0), Tracker{Address: "http://off.invalid"}, on("http://old.invalid:80/s3cret/announce?more", 1), on("http://old.invalid:81/", 1), on("http://last.invalid", 40), on("dht://", 41))
 	other := b.load("C", nil, on("http://other.invalid/", 0))
 	// Somebody turned this one off.
 	off := b.load("D", nil, Tracker{Address: oldTracker}, on("http://other.invalid/", 0))
@@ -293,7 +314,7 @@ func TestReplaceTrackers(t *testing.T) {
 	}
 	for letter, want := range map[string]string{
 		"A": "(0:" + oldTracker + ") 0:" + newTracker,
-		"B": "0:udp://first.invalid (0:" + oldTracker + ") 0:" + newTracker + " (1:http://old.invalid:80/s3cret/announce?more) 1:http://old.invalid:81/ 1:" + newTracker + "?more 40:http://last.invalid 41:dht://",
+		"B": "0:udp://first.invalid (0:" + oldTracker + ") (0:http://off.invalid) 0:" + newTracker + " (1:http://old.invalid:80/s3cret/announce?more) 1:http://old.invalid:81/ 1:" + newTracker + "?more 40:http://last.invalid 41:dht://",
 		"C": "0:http://other.invalid/",
 		"D": "(0:" + oldTracker + ") 0:http://other.invalid/",
 	} {
@@ -358,6 +379,45 @@ func TestReplaceTrackersMendsFiles(t *testing.T) {
 	if want := []string{"d.save_resume A"}; !slices.Equal(b.changes, want) {
 		t.Errorf("it changed %q", b.changes)
 	}
+	// A file that is as it should be is read, and not written.
+	b.runs = 0
+	if err := b.client.ReplaceTrackers(moveTracker, torrent); err != nil || b.runs != 1 {
+		t.Errorf("with a file that is right: %v after %d runs", err, b.runs)
+	}
+}
+
+// Two addresses can have the same successor, and one can be listed twice.
+func TestReplaceTrackersThatBecomeOne(t *testing.T) {
+	b := newRetrackBench(t)
+	secure := strings.Replace(oldTracker, "http://old.invalid:80", "https://old.invalid", 1)
+	torrent := b.load("A", map[string]any{"announce-list": []any{[]any{oldTracker, secure}, []any{oldTracker}}},
+		Tracker{Address: oldTracker, Enabled: true}, Tracker{Address: secure, Enabled: true, Group: 1}, Tracker{Address: oldTracker, Group: 2})
+	both := func(address string) string {
+		if strings.Contains(address, "old.invalid") {
+			return newTracker
+		}
+		return address
+	}
+	if err := b.client.ReplaceTrackers(both, torrent); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := b.listOf("A"), "(0:"+oldTracker+") 0:"+newTracker+" (1:"+secure+") (2:"+oldTracker+")"; got != want {
+		t.Errorf("its trackers are %s, want %s", got, want)
+	}
+	if got := b.fileOf("A"); strings.Count(got, newTracker) != 2 || strings.Contains(got, "old.invalid") { // announce, and a list of one list
+		t.Errorf("its file has %s", got)
+	}
+}
+
+// A torrent can go while its trackers change.
+func TestReplaceTrackersOfATorrentThatGoes(t *testing.T) {
+	b := newRetrackBench(t)
+	torrent := b.load("A", nil, Tracker{Address: oldTracker, Enabled: true})
+	b.onLook = func(*hosted) { delete(b.torrents, torrent.Hash) }
+	var batch *BatchError
+	if err := b.client.ReplaceTrackers(moveTracker, torrent); !errors.As(err, &batch) || !errors.Is(batch.Failed[torrent.Hash], ErrNotFound) || len(batch.Unconfirmed) > 0 {
+		t.Errorf("ReplaceTrackers = %v", err)
+	}
 }
 
 // The trackers of a torrent change places while they are changed, and one can
@@ -370,6 +430,9 @@ func TestReplaceTrackersLooksAgain(t *testing.T) {
 		looks++
 		for i := range torrent.list {
 			torrent.list[i].Busy = torrent.list[i].Address == oldTracker && looks < 5
+		}
+		if looks == 3 { // somebody adds one
+			torrent.list = append(torrent.list, Tracker{Address: "http://added.invalid/", Enabled: true, Group: 1})
 		}
 		if looks == 5 {
 			// This answer is out of date when the next call comes: the places
@@ -390,7 +453,7 @@ func TestReplaceTrackersLooksAgain(t *testing.T) {
 	if err := b.client.ReplaceTrackers(moveTracker, torrent); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := b.listOf("A"), "(0:"+oldTracker+") 0:http://one.invalid/ 0:"+newTracker; got != want {
+	if got, want := b.listOf("A"), "(0:"+oldTracker+") 0:http://one.invalid/ 0:"+newTracker+" 1:http://added.invalid/"; got != want {
 		t.Errorf("its trackers are %s, want %s", got, want)
 	}
 	want := []string{"+" + newTracker + " in 0", "-http://one.invalid/", "-" + oldTracker, "+http://one.invalid/", "d.save_resume A"}
@@ -505,7 +568,7 @@ func TestReplaceTrackersInTrouble(t *testing.T) {
 	}
 	b.session = session
 
-	for _, address := range []string{"", "new.invalid", "HTTP://new.invalid/", "dht://", "http://", "http:///s3cret", "http://new.invalid/s3cret\n", "wss://new.invalid/", "http://new.invalid:port/s3cret"} {
+	for _, address := range []string{"", "new.invalid", "HTTP://new.invalid/", "dht://", "http://", "http:///s3cret", "http://new.invalid/s3cret\n", "wss://new.invalid/", "http://new.invalid:port/s3cret", "http://new.invalid/s3cret\xff"} {
 		torrent := b.load("B", nil, Tracker{Address: oldTracker, Enabled: true})
 		b.runs, b.changes = 0, nil
 		err := b.client.ReplaceTrackers(func(string) string { return address }, torrent)
@@ -584,6 +647,7 @@ func TestReplaceAnnounce(t *testing.T) {
 		{"d13:announce-listll1:ael1:bel1:cee4:infode", "d13:announce-listll2:A!el1:Cee"},
 		{"d13:announce-listll1:a1:xel1:x2:A!ee4:infode", "d13:announce-listll1:xel1:x2:A!ee"},
 		{"d13:announce-listll1:xel1:xee4:infode", "d13:announce-listll1:xel1:xee"},
+		{"d13:announce-listll1:ael3: A!ee4:infode", "d13:announce-listll3: A!ee"},
 		{"d13:announce-listlleli7eed1:a1:aee4:infode", "d13:announce-listlleli7eed1:a1:aee"},
 		{"d13:announce-listl1:ae8:announce1:b4:infode", "d13:announce-listl2:A!e8:announce2:A!"},
 		{"d13:announce-listle4:infode", "d13:announce-listle"},
