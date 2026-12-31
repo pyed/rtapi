@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -304,18 +303,18 @@ func (r *Rtorrent) GetVersionContext(ctx context.Context) (string, error) {
 // that set the new torrent's directory and label when they are given.
 func buildLoadRequest(method string, source xmlrpcParam, dir, label string) (string, error) {
 	params := []xmlrpcParam{newStringParam(""), source}
-	for _, command := range []struct{ name, setter, value string }{
-		{"directory", "d.directory.set=", dir},
-		{"label", "d.custom1.set=", label},
+	for _, setting := range []struct{ name, setter, value string }{
+		{"directory", "d.directory.set", dir},
+		{"label", "d.custom1.set", label},
 	} {
-		if command.value == "" {
+		if setting.value == "" {
 			continue
 		}
-		argument, err := commandArgument(command.value)
+		set, err := command(setting.setter, setting.value)
 		if err != nil {
-			return "", fmt.Errorf("rtapi: %s %q: %w", command.name, command.value, err)
+			return "", fmt.Errorf("rtapi: %s %q: %w", setting.name, setting.value, err)
 		}
-		params = append(params, newStringParam(command.setter+argument))
+		params = append(params, newStringParam(set))
 	}
 	return marshalMethodCall(xmlrpcMethodCall{MethodName: method, Params: params})
 }
@@ -942,47 +941,6 @@ func (r *Rtorrent) DownloadRawContext(ctx context.Context, data []byte, options 
 	}
 	if _, err := r.execute(ctx, req); err != nil {
 		return fmt.Errorf("rtapi: raw download: %w", err)
-	}
-	return nil
-}
-
-// makeDirectory makes the folder $2 inside $1, which it does not make.
-const makeDirectory = `cd "$1" && mkdir -p -- "$2"`
-
-// MakeDirectory makes folder, a path inside base, and the folders between, on
-// rTorrent's machine and as its user. base has to exist: when that is on a disk
-// that is not mounted, nothing is made in its place.
-//
-// A torrent needs this when more than the last folder of its directory is
-// missing. rTorrent makes that one only, and otherwise does not start the
-// torrent, without a word.
-//
-// It has rTorrent run a shell, with the paths as its arguments, and wait for
-// it. In a container that sets no limit on open files, rTorrent 0.9 takes
-// minutes to run anything, during which it does nothing else, so this is for
-// when a torrent does not start rather than for every load.
-func (r *Rtorrent) MakeDirectory(base, folder string) error {
-	return r.MakeDirectoryContext(context.Background(), base, folder)
-}
-
-// MakeDirectoryContext is MakeDirectory with a context.
-func (r *Rtorrent) MakeDirectoryContext(ctx context.Context, base, folder string) error {
-	inside := path.Clean(folder)
-	switch {
-	case !path.IsAbs(base):
-		return fmt.Errorf("rtapi: make directory: %q is not an absolute path", base)
-	case folder == "" || path.IsAbs(inside) || inside == ".." || strings.HasPrefix(inside, "../"):
-		return fmt.Errorf("rtapi: make directory: %q is not a path inside a folder", folder)
-	}
-	params := []xmlrpcValue{newStringValue("")}
-	for _, argument := range []string{"sh", "-c", makeDirectory, "sh", base, inside} {
-		if err := checkText(argument); err != nil {
-			return fmt.Errorf("rtapi: make directory: %w", err)
-		}
-		params = append(params, newStringValue(argument))
-	}
-	if _, err := r.call(ctx, "execute.throw", params...); err != nil {
-		return fmt.Errorf("rtapi: make directory: %w", err)
 	}
 	return nil
 }

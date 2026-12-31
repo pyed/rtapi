@@ -17,7 +17,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1137,51 +1136,5 @@ func TestSetLabelSetsEachTorrentsCustom1(t *testing.T) {
 	}
 	if err := client.SetLabel("", &Torrent{Hash: testHash}, &Torrent{Hash: other}, &Torrent{Hash: strings.Repeat("C", 40)}); err == nil {
 		t.Fatal("a fault for one torrent was not reported")
-	}
-}
-
-func TestMakeDirectory(t *testing.T) {
-	var asked []string
-	answer := response(intValue(0))
-	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
-		asked = []string{call.MethodName}
-		for _, param := range call.Params {
-			asked = append(asked, *param.Value.String)
-		}
-		return answer
-	})
-	// The paths are arguments of a script that never changes, so nothing in
-	// them is run.
-	odd := "$(reboot) `reboot` \"; reboot; 日本"
-	for folder, want := range map[string]string{
-		"tv/new": "tv/new", "./tv//new/": "tv/new", "tv/../films": "films", ".": ".", "..films": "..films", "-p": "-p", odd: odd,
-	} {
-		if err := client.MakeDirectory("/downloads", folder); err != nil {
-			t.Errorf("%q: %v", folder, err)
-		}
-		if want := []string{"execute.throw", "", "sh", "-c", makeDirectory, "sh", "/downloads", want}; !slices.Equal(asked, want) {
-			t.Errorf("%q asked for %q, want %q", folder, asked, want)
-		}
-	}
-	answer = topLevelFault(-503, "Bad return code.")
-	if err := client.MakeDirectory("/downloads", "tv"); err == nil || !strings.Contains(err.Error(), "Bad return code.") {
-		t.Errorf("a folder that could not be made: %v", err)
-	}
-
-	asked = nil
-	for _, test := range []struct {
-		base, folder string
-		unsafe       bool
-	}{
-		{"", "tv", false}, {"downloads", "tv", false}, {"/downloads", "", false}, {"/downloads", "/etc", false},
-		{"/downloads", "..", false}, {"/downloads", "../etc", false}, {"/downloads", "tv/../../etc", false},
-		{"/downloads", "tv\nnew", true}, {"/downloads", "tv\xff", true}, {"/down\x00loads", "tv", true},
-	} {
-		if err := client.MakeDirectory(test.base, test.folder); err == nil || errors.Is(err, ErrCommandArgument) != test.unsafe {
-			t.Errorf("MakeDirectory(%q, %q) = %v", test.base, test.folder, err)
-		}
-	}
-	if asked != nil {
-		t.Errorf("asked for %q", asked)
 	}
 }

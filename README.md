@@ -149,6 +149,11 @@ stay within the 512 KiB rTorrent accepts by default.
   missing, the torrent does not start, and rTorrent does not say why: it is
   `Stopped`, with `Started` still 0. `MakeDirectory` makes the folders, and
   `Start` then starts it.
+- `MoveData` moves the data of a torrent, or of several that share it, to
+  another folder on rTorrent's machine, where rTorrent goes on with it. It
+  stops the torrent, renames its data, and starts it again, all within one
+  request, and when any of that fails, everything is where it was. Data is never
+  copied or overwritten, so both folders have to be on one file system.
 - `Torrent.TrackerCount` is how many trackers a torrent lists. `Message` is
   what the last tracker to answer said, which need not be the first.
   `Tracker` is the first tracker's address. Of an address that does not parse,
@@ -209,7 +214,7 @@ torrent without a tracker no longer makes `GetTorrent`, `Torrents`, and
 closed, or that failed to start before, and torrents rTorrent stopped for an
 error are in the state `Error`. It adds `BatchError`, `HTTPError`,
 `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`, `MakeDirectory`,
-`ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
+`MoveData`, `ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
 `Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
 `DownTotal`, `Left`, `Partial`, `Peers`, and `Seeds`. `ETA` no longer counts
 skipped files. Lists use less than half the memory, and the trackers of a large

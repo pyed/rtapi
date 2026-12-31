@@ -67,14 +67,19 @@ func testTorrent(info map[string]any, announce string) ([]byte, string) {
 
 // dataTorrent is testTorrent for a file of data that rTorrent can check.
 func dataTorrent(name string, data []byte) ([]byte, string) {
+	info := map[string]any{"name": name, "length": len(data), "piece length": 16384, "pieces": pieceSums(data)}
+	sum := sha1.Sum(bencode(info))
+	return bencode(map[string]any{"info": info, "announce": "http://data.invalid/announce"}), strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+// pieceSums are the checksums of data's pieces, as an info dictionary has them.
+func pieceSums(data []byte) string {
 	var sums strings.Builder
 	for piece := range slices.Chunk(data, 16384) {
 		sum := sha1.Sum(piece)
 		sums.Write(sum[:])
 	}
-	info := map[string]any{"name": name, "length": len(data), "piece length": 16384, "pieces": sums.String()}
-	sum := sha1.Sum(bencode(info))
-	return bencode(map[string]any{"info": info, "announce": "http://" + name + ".invalid/announce"}), strings.ToUpper(hex.EncodeToString(sum[:]))
+	return sums.String()
 }
 
 // TestIntegrationAgainstRTorrent runs the client against a real rTorrent,
@@ -202,6 +207,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	checkTrackerless(t, rt)
 	checkConditions(t, rt, address)
 	checkStart(t, rt)
+	checkMove(t, rt)
 	loadLarge(t, rt)
 	all, err := rt.TorrentsContext(ctx)
 	if err != nil {
@@ -444,21 +450,9 @@ func checkStart(t *testing.T, rt *Rtorrent) {
 		waitLoaded(t, rt, hash)
 		return hash
 	}
-	// settled returns a torrent once rTorrent has checked its data.
 	settled := func(hash string) *Torrent {
 		t.Helper()
-		for range 100 {
-			torrent, err := rt.GetTorrentContext(ctx, hash)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if torrent.State != Hashing {
-				return torrent
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		t.Fatalf("rTorrent does not get done checking %s", hash)
-		return nil
+		return waitChecked(t, rt, hash)
 	}
 	do := func(what string, err error) {
 		t.Helper()
@@ -589,6 +583,142 @@ func loadLarge(t *testing.T, rt *Rtorrent) {
 	if err := rt.DeleteMetadata(&Torrent{Hash: hash}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// checkMove checks that MoveData moves the data of torrents that run and of
+// those that do not, and that rTorrent goes on with it there.
+func checkMove(t *testing.T, rt *Rtorrent) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	do := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	data := bytes.Repeat([]byte("moved"), 10000)
+	write := func(file string, data []byte) {
+		t.Helper()
+		do("make a folder", os.MkdirAll(path.Dir(file), 0o755))
+		do("write", os.WriteFile(file, data, 0o600))
+	}
+	load := func(torrent []byte, hash, dir string, stopped bool) {
+		t.Helper()
+		do("load", rt.DownloadRawContext(ctx, torrent, &DotTorrentWithOptions{Dir: dir, Stopped: stopped}))
+		waitLoaded(t, rt, hash)
+		t.Cleanup(func() { rt.DeleteMetadata(&Torrent{Hash: hash}) })
+	}
+	in := path.Join(dir, "in")
+
+	// A file whose name a shell or rTorrent could trip over, of two torrents.
+	name := "~$(touch run) `touch run` \"it's\" $1 \\ *; ünï.bin"
+	write(path.Join(in, name), data)
+	single, singleHash := dataTorrent(name, data)
+	load(single, singleHash, in, false)
+	info := map[string]any{"name": name, "length": len(data), "source": "another", "piece length": 16384, "pieces": pieceSums(data)}
+	sum := sha1.Sum(bencode(info))
+	twin, twinHash := bencode(map[string]any{"info": info, "announce": "http://twin.invalid/announce"}), strings.ToUpper(hex.EncodeToString(sum[:]))
+	load(twin, twinHash, in, true)
+	if torrent := waitChecked(t, rt, singleHash); !torrent.Active || torrent.Percent != "100%" {
+		t.Fatalf("a torrent whose data is there: %+v", torrent)
+	}
+	// rTorrent does not look at data again that has the date it knows, or it
+	// would miss this.
+	file := path.Join(in, name)
+	was, err := os.Stat(file)
+	do("look", err)
+	write(file, bytes.ToUpper(data))
+	do("date", os.Chtimes(file, was.ModTime(), was.ModTime()))
+
+	odd := "films/$new \"folder\" \\ it's"
+	start := time.Now()
+	do("move a file", rt.MoveDataContext(ctx, dir, odd, &Torrent{Hash: singleHash}, &Torrent{Hash: twinHash}))
+	t.Logf("moving a file took %s", time.Since(start).Round(time.Millisecond))
+	place := path.Join(dir, odd, name)
+	if _, err := os.Stat(place); err != nil {
+		t.Error(err)
+	}
+	for hash, active := range map[string]bool{singleHash: true, twinHash: false} {
+		torrent := waitChecked(t, rt, hash)
+		if torrent.Directory != path.Dir(place) || torrent.Path != place || torrent.Active != active || active && torrent.Percent != "100%" {
+			t.Errorf("after the move: %+v", torrent)
+		}
+	}
+	do("look", rt.CheckContext(ctx, &Torrent{Hash: singleHash}))
+	if torrent := waitChecked(t, rt, singleHash); torrent.Percent == "100%" {
+		t.Errorf("a check does not find that the data changed: %+v", torrent)
+	}
+
+	// A folder, of a torrent that does not run.
+	info = map[string]any{"name": "Show", "piece length": 16384, "pieces": pieceSums(data), "files": []any{
+		map[string]any{"length": 20000, "path": []any{"e01.mkv"}},
+		map[string]any{"length": len(data) - 20000, "path": []any{"extra", "e02.mkv"}},
+	}}
+	sum = sha1.Sum(bencode(info))
+	show, showHash := bencode(map[string]any{"info": info, "announce": "http://show.invalid/announce"}), strings.ToUpper(hex.EncodeToString(sum[:]))
+	write(path.Join(in, "Show", "e01.mkv"), data[:20000])
+	write(path.Join(in, "Show", "extra", "e02.mkv"), data[20000:])
+	write(path.Join(in, "Show", "e01.srt"), []byte("mine"))
+	load(show, showHash, in, true)
+	do("move a folder", rt.MoveDataContext(ctx, dir, "tv", &Torrent{Hash: showHash}))
+	torrent := waitChecked(t, rt, showHash)
+	if want := path.Join(dir, "tv", "Show"); torrent.Directory != want || torrent.Path != want || torrent.Active {
+		t.Errorf("a folder that moved: %+v", torrent)
+	}
+	do("start", rt.StartContext(ctx, &Torrent{Hash: showHash}))
+	if torrent := waitChecked(t, rt, showHash); !torrent.Active || torrent.Percent != "100%" {
+		t.Errorf("a folder that moved does not start: %+v", torrent)
+	}
+	if _, err := os.Stat(path.Join(dir, "tv", "Show", "e01.srt")); err != nil {
+		t.Error(err)
+	}
+
+	// What does not work changes nothing.
+	write(path.Join(dir, "taken", "Show"), nil)
+	for base, says := range map[string]string{path.Join(dir, "taken"): "something", path.Join(dir, "gone"): "no folder", "/dev/shm": "not on one file system"} {
+		if base == "/dev/shm" {
+			if _, err := os.Stat(base); err != nil {
+				continue
+			}
+		}
+		err := rt.MoveDataContext(ctx, base, ".", &Torrent{Hash: showHash})
+		if t.Logf("to %s: %v", base, err); err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("moving to %s: %v", base, err)
+		}
+		if torrent := waitChecked(t, rt, showHash); !torrent.Active || torrent.Directory != path.Join(dir, "tv", "Show") {
+			t.Errorf("after a move that failed: %+v", torrent)
+		}
+	}
+	var there []string
+	entries, err := os.ReadDir(dir)
+	do("read", err)
+	for _, entry := range entries {
+		there = append(there, entry.Name())
+	}
+	if !slices.Equal(there, []string{"films", "in", "taken", "tv"}) {
+		t.Errorf("the folder holds %q", there)
+	}
+	if entries, err := os.ReadDir(in); err != nil || len(entries) != 0 {
+		t.Errorf("the folder everything was in holds %v, %v", entries, err)
+	}
+}
+
+// waitChecked returns the torrent with hash once rTorrent has checked its data.
+func waitChecked(t *testing.T, rt *Rtorrent, hash string) *Torrent {
+	t.Helper()
+	for range 100 {
+		torrent, err := rt.GetTorrent(hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if torrent.State != Hashing {
+			return torrent
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("rTorrent does not get done checking %s", hash)
+	return nil
 }
 
 // waitLoaded waits for rTorrent to list every one of hashes; it loads
