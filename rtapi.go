@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -81,7 +80,7 @@ type Torrent struct {
 	// active its State is Leeching, as rTorrent says, though it only uploads.
 	Partial bool
 	// Peers is how many peers the torrent is connected to, and Seeds how many
-	// of those have all of it. Only GetTorrent sets them.
+	// of those have all of it. Only GetTorrent and GetTorrents set them.
 	Peers, Seeds int
 }
 
@@ -191,8 +190,9 @@ type Rtorrent struct {
 	// still bounds each request.
 	HTTPClient *http.Client
 	// renamedMulticall is set, atomically, once rTorrent has answered that it
-	// has no d.multicall2.
-	renamedMulticall int32
+	// has no d.multicall2, and unfilteredMulticall once it has answered that it
+	// has no d.multicall.filtered.
+	renamedMulticall, unfilteredMulticall int32
 }
 
 // NewRtorrent connects to rTorrent at address: the path of an SCGI Unix
@@ -279,103 +279,6 @@ func (r *Rtorrent) GetVersion() (string, error) {
 // GetVersionContext is GetVersion with a context.
 func (r *Rtorrent) GetVersionContext(ctx context.Context) (string, error) {
 	return r.getVersion(ctx)
-}
-
-// A torrentField is one d.* getter, and how its value is read into a torrent.
-type torrentField struct {
-	getter string
-	read   func(*torrentParts, *xmlrpcValue) error
-	// extra marks what a brief list leaves out.
-	extra bool
-}
-
-// torrentParts is a torrent being read, with the values of the fields that
-// Torrent holds in another form.
-type torrentParts struct {
-	*Torrent
-	active, complete, hashing, multiFile, private uint64
-	ratio, trackers, wantedChunks, chunkSize      uint64
-	peers, seeds                                  uint64
-	connection                                    string
-}
-
-func textField(getter string, target func(*torrentParts) *string) torrentField {
-	return torrentField{getter: getter, read: func(t *torrentParts, value *xmlrpcValue) (err error) {
-		*target(t), err = value.stringValue()
-		return err
-	}}
-}
-
-func numberField(getter string, target func(*torrentParts) *uint64) torrentField {
-	return torrentField{getter: getter, read: func(t *torrentParts, value *xmlrpcValue) (err error) {
-		*target(t), err = value.uint64Value()
-		return err
-	}}
-}
-
-func extra(field torrentField) torrentField {
-	field.extra = true
-	return field
-}
-
-// torrentFields are what lists ask of each torrent, in order.
-var torrentFields = []torrentField{
-	textField("d.name", func(t *torrentParts) *string { return &t.Name }),
-	textField("d.hash", func(t *torrentParts) *string { return &t.Hash }),
-	numberField("d.down.rate", func(t *torrentParts) *uint64 { return &t.DownRate }),
-	numberField("d.up.rate", func(t *torrentParts) *uint64 { return &t.UpRate }),
-	numberField("d.size_bytes", func(t *torrentParts) *uint64 { return &t.Size }),
-	numberField("d.completed_bytes", func(t *torrentParts) *uint64 { return &t.Completed }),
-	numberField("d.ratio", func(t *torrentParts) *uint64 { return &t.ratio }),
-	numberField("d.up.total", func(t *torrentParts) *uint64 { return &t.UpTotal }),
-	numberField("d.down.total", func(t *torrentParts) *uint64 { return &t.DownTotal }),
-	extra(numberField("d.load_date", func(t *torrentParts) *uint64 { return &t.Age })),
-	textField("d.message", func(t *torrentParts) *string { return &t.Message }),
-	extra(textField("d.base_path", func(t *torrentParts) *string { return &t.Path })),
-	numberField("d.is_active", func(t *torrentParts) *uint64 { return &t.active }),
-	textField("d.connection_current", func(t *torrentParts) *string { return &t.connection }),
-	numberField("d.complete", func(t *torrentParts) *uint64 { return &t.complete }),
-	numberField("d.hashing", func(t *torrentParts) *uint64 { return &t.hashing }),
-	extra(textField("d.custom1", func(t *torrentParts) *string { return &t.Label })),
-	extra(textField("d.directory", func(t *torrentParts) *string { return &t.Directory })),
-	extra(numberField("d.is_multi_file", func(t *torrentParts) *uint64 { return &t.multiFile })),
-	numberField("d.timestamp.finished", func(t *torrentParts) *uint64 { return &t.Finished }),
-	extra(numberField("d.timestamp.started", func(t *torrentParts) *uint64 { return &t.Started })),
-	numberField("d.is_private", func(t *torrentParts) *uint64 { return &t.private }),
-	numberField("d.tracker_size", func(t *torrentParts) *uint64 { return &t.trackers }),
-	numberField("d.wanted_chunks", func(t *torrentParts) *uint64 { return &t.wantedChunks }),
-	numberField("d.chunk_size", func(t *torrentParts) *uint64 { return &t.chunkSize }),
-}
-
-// briefFields are the torrentFields of a brief list.
-var briefFields = slices.DeleteFunc(slices.Clone(torrentFields), func(field torrentField) bool { return field.extra })
-
-// cardFields are what GetTorrent asks of its torrent.
-var cardFields = append(slices.Clone(torrentFields),
-	numberField("d.peers_connected", func(t *torrentParts) *uint64 { return &t.peers }),
-	numberField("d.peers_complete", func(t *torrentParts) *uint64 { return &t.seeds }),
-)
-
-func getters(fields []torrentField) []string {
-	names := make([]string, len(fields))
-	for i, field := range fields {
-		names[i] = field.getter
-	}
-	return names
-}
-
-func buildTorrentsRequest() (string, error) {
-	return buildDownloadMulticall("d.multicall2", getters(torrentFields))
-}
-
-// buildDownloadMulticall builds a call of method, d.multicall2 or d.multicall,
-// for fields of every torrent.
-func buildDownloadMulticall(method string, fields []string) (string, error) {
-	params := []xmlrpcParam{newStringParam(""), newStringParam("main")}
-	for _, field := range fields {
-		params = append(params, newStringParam(field+"="))
-	}
-	return marshalMethodCall(xmlrpcMethodCall{MethodName: method, Params: params})
 }
 
 // buildLoadRequest builds a load call for source, followed by the commands
@@ -516,6 +419,9 @@ func decodeMethodResponse(r io.Reader, limit int64) (*xmlrpcMethodResponse, erro
 	return decodePayload(payload)
 }
 
+// errTooLong is the error of a response over MaxResponseSize.
+var errTooLong = errors.New("response is too long")
+
 // readMethodResponse reads a response of length bytes, or of unknown length
 // when length is negative, and returns it from its methodResponse element on.
 func readMethodResponse(r io.Reader, limit, length int64) ([]byte, error) {
@@ -527,7 +433,7 @@ func readMethodResponse(r io.Reader, limit, length int64) ([]byte, error) {
 		return nil, fmt.Errorf("rtapi: read response: %w", err)
 	}
 	if int64(len(payload)) > limit {
-		return nil, fmt.Errorf("rtapi: response exceeds %d bytes", limit)
+		return nil, fmt.Errorf("rtapi: %w: it exceeds %d bytes", errTooLong, limit)
 	}
 	start := bytes.Index(payload, []byte("<methodResponse"))
 	if start == -1 {
@@ -861,255 +767,6 @@ func contextError(ctx context.Context, err error) error {
 	return err
 }
 
-// Torrents returns every torrent, with its tracker. List is cheaper when the
-// trackers are not needed.
-func (r *Rtorrent) Torrents() (Torrents, error) {
-	return r.TorrentsContext(context.Background())
-}
-
-// TorrentsContext is Torrents with a context.
-func (r *Rtorrent) TorrentsContext(ctx context.Context) (Torrents, error) {
-	return r.ListContext(ctx, ListOptions{Trackers: true})
-}
-
-// ListOptions chooses what List fetches.
-type ListOptions struct {
-	// Trackers sets each torrent's Tracker, as Torrents does. That takes more
-	// requests, with a call per torrent, which is slow for large libraries.
-	Trackers bool
-	// Brief leaves out Path, Directory, MultiFile, Label, Age, and Started,
-	// which makes the list a third smaller, and as much less work for rTorrent.
-	// It suits programs that list torrents again and again to follow them.
-	Brief bool
-}
-
-// List returns every torrent, leaving Tracker unset unless options ask for it.
-func (r *Rtorrent) List(options ListOptions) (Torrents, error) {
-	return r.ListContext(context.Background(), options)
-}
-
-// ListContext is List with a context.
-func (r *Rtorrent) ListContext(ctx context.Context, options ListOptions) (Torrents, error) {
-	fields := torrentFields
-	if options.Brief {
-		fields = briefFields
-	}
-	torrents, err := listRows(ctx, r, getters(fields), func(row []xmlrpcValue) (*Torrent, error) {
-		return parseTorrent(fields, row)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if options.Trackers {
-		if err := r.getTrackers(ctx, torrents); err != nil {
-			return nil, err
-		}
-	}
-	return torrents, nil
-}
-
-// Trackers sets the Tracker of each of ts, for torrents listed without them.
-func (r *Rtorrent) Trackers(ts Torrents) error {
-	return r.TrackersContext(context.Background(), ts)
-}
-
-// TrackersContext is Trackers with a context.
-func (r *Rtorrent) TrackersContext(ctx context.Context, ts Torrents) error {
-	if _, err := torrentHashes(ts); err != nil {
-		return err
-	}
-	return r.getTrackers(ctx, ts)
-}
-
-// Hashes returns the info-hash of every torrent, which is much cheaper than
-// listing them for finding out which are loaded.
-func (r *Rtorrent) Hashes() ([]string, error) {
-	return r.HashesContext(context.Background())
-}
-
-// HashesContext is Hashes with a context.
-func (r *Rtorrent) HashesContext(ctx context.Context) ([]string, error) {
-	return listRows(ctx, r, []string{"d.hash"}, func(row []xmlrpcValue) (string, error) {
-		hash, err := row[0].stringValue()
-		if err != nil {
-			return "", fmt.Errorf("rtapi: parse torrent hash: %w", err)
-		}
-		return hash, nil
-	})
-}
-
-// A Transfer is how much of a torrent's data rTorrent has uploaded and
-// downloaded, in bytes. It counts the torrent's own data, not the protocol
-// messages exchanged with peers, which rTorrent's global totals include.
-// rTorrent keeps both counts across restarts (from 0.9.8; 0.9.6 keeps only
-// Up), and they start over if the torrent is removed and added again.
-type Transfer struct {
-	Hash     string
-	Up, Down uint64
-}
-
-// Transfers returns every torrent's Transfer, which is much cheaper than
-// listing them.
-func (r *Rtorrent) Transfers() ([]Transfer, error) {
-	return r.TransfersContext(context.Background())
-}
-
-// TransfersContext is Transfers with a context.
-func (r *Rtorrent) TransfersContext(ctx context.Context) ([]Transfer, error) {
-	return listRows(ctx, r, []string{"d.hash", "d.up.total", "d.down.total"}, func(row []xmlrpcValue) (transfer Transfer, err error) {
-		if transfer.Hash, err = row[0].stringValue(); err == nil {
-			if transfer.Up, err = row[1].uint64Value(); err == nil {
-				transfer.Down, err = row[2].uint64Value()
-			}
-		}
-		if err != nil {
-			return Transfer{}, fmt.Errorf("rtapi: parse torrent transfer: %w", err)
-		}
-		return transfer, nil
-	})
-}
-
-// listRows requests fields of every torrent and returns what parse makes of
-// each torrent's row, which has a value for each field and is valid only
-// during the call. parse may see a row twice, so it must not count them.
-//
-// rTorrent plans to drop d.multicall2, an alias of d.multicall since 0.16, so
-// a client whose rTorrent answers that it has no d.multicall2 switches.
-func listRows[T any](ctx context.Context, r *Rtorrent, fields []string, parse func(row []xmlrpcValue) (T, error)) ([]T, error) {
-	method := "d.multicall2"
-	if atomic.LoadInt32(&r.renamedMulticall) != 0 {
-		method = "d.multicall"
-	}
-	req, err := buildDownloadMulticall(method, fields)
-	if err != nil {
-		return nil, err
-	}
-	payload, err := r.exchange(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	checked := func(row []xmlrpcValue) (T, error) {
-		if len(row) < len(fields) {
-			var none T
-			return none, fmt.Errorf("rtapi: expected %d torrent fields, got %d", len(fields), len(row))
-		}
-		return parse(row)
-	}
-	if rows, ok, err := decodeFastRows(payload, checked); ok {
-		return rows, err
-	}
-	resp, err := decodePayload(payload)
-	var fault *XMLRPCFault
-	if method == "d.multicall2" && errors.As(err, &fault) && fault.Code == noSuchMethod {
-		atomic.StoreInt32(&r.renamedMulticall, 1)
-		return listRows(ctx, r, fields, parse)
-	}
-	if err != nil {
-		return nil, err
-	}
-	values, err := resp.arrayParam()
-	if err != nil {
-		return nil, err
-	}
-	rows := make([]T, len(values))
-	for i, value := range values {
-		row, err := value.arrayValues()
-		if err != nil {
-			return nil, fmt.Errorf("rtapi: parse torrent: %w", err)
-		}
-		if rows[i], err = checked(row); err != nil {
-			return nil, err
-		}
-	}
-	return rows, nil
-}
-
-// noSuchMethod is the fault code of a call to a method rTorrent does not have.
-const noSuchMethod = -506
-
-// parseTorrent reads a torrent from values, one for each of fields.
-func parseTorrent(fields []torrentField, values []xmlrpcValue) (*Torrent, error) {
-	parts := torrentParts{Torrent: new(Torrent)}
-	for i, field := range fields {
-		if err := field.read(&parts, &values[i]); err != nil {
-			return nil, fmt.Errorf("rtapi: parse %s: %w", field.getter, err)
-		}
-	}
-	t := parts.Torrent
-	t.Ratio = math.Round(float64(parts.ratio)/10) / 100
-	t.MultiFile = parts.multiFile != 0
-	t.Private = parts.private != 0
-	t.TrackerCount = int(min(parts.trackers, math.MaxInt32))
-	t.Peers = int(min(parts.peers, math.MaxInt32))
-	t.Seeds = int(min(parts.seeds, math.MaxInt32))
-	if parts.complete == 0 {
-		t.Partial = parts.wantedChunks == 0
-		// Chunks are all one size except the last, which can be smaller.
-		t.Left = min(parts.wantedChunks*parts.chunkSize, t.Size-min(t.Completed, t.Size))
-	}
-	t.Percent = percentDone(t.Size, t.Completed)
-	t.ETA = secondsLeft(t.Left, t.DownRate)
-
-	switch active := parts.active == 1; {
-	case active && t.Message != "":
-		t.State = Error
-	case parts.hashing != 0:
-		t.State = Hashing
-	case active && parts.complete == 1:
-		t.State = Seeding
-	case active && parts.connection == "leech":
-		t.State = Leeching
-	case parts.complete == 1:
-		t.State = Complete
-	default:
-		t.State = Stopped
-	}
-	return t, nil
-}
-
-// GetTorrent takes a hash and returns *Torrent
-func (r *Rtorrent) GetTorrent(hash string) (*Torrent, error) {
-	return r.GetTorrentContext(context.Background(), hash)
-}
-
-// GetTorrentContext is GetTorrent with a context.
-func (r *Rtorrent) GetTorrentContext(ctx context.Context, hash string) (*Torrent, error) {
-	if strings.TrimSpace(hash) == "" {
-		return nil, fmt.Errorf("rtapi: torrent hash must not be empty")
-	}
-	// Ask for this torrent's fields and tracker alone, rather than listing
-	// every torrent.
-	calls := make([]methodCall, 0, len(cardFields)+1)
-	for _, field := range cardFields {
-		calls = append(calls, newCall(field.getter, hash))
-	}
-	calls = append(calls, newCall("t.url", hash+":t0"))
-	answers, err := r.multicall(ctx, calls)
-	if err != nil {
-		return nil, err
-	}
-	values := make([]xmlrpcValue, len(cardFields))
-	for i, field := range cardFields {
-		if errors.Is(answers[i].err, ErrNotFound) {
-			return nil, markedError{fmt.Errorf("rtapi: no torrent with hash %q", hash), ErrNotFound}
-		}
-		if answers[i].err != nil {
-			return nil, fmt.Errorf("rtapi: get %s: %w", field.getter, answers[i].err)
-		}
-		if values[i], err = answers[i].value.firstArrayValue(); err != nil {
-			return nil, fmt.Errorf("rtapi: parse %s: %w", field.getter, err)
-		}
-	}
-	torrent, err := parseTorrent(cardFields, values)
-	if err != nil {
-		return nil, err
-	}
-	if torrent.Tracker, err = parseTracker(answers[len(cardFields)]); err != nil {
-		return nil, fmt.Errorf("rtapi: get tracker: %w", err)
-	}
-	return torrent, nil
-}
-
 // call sends one method call and returns its result.
 func (r *Rtorrent) call(ctx context.Context, method string, params ...xmlrpcValue) (xmlrpcValue, error) {
 	call := xmlrpcMethodCall{MethodName: method}
@@ -1173,64 +830,6 @@ func (r *Rtorrent) FreeDiskSpacesContext(ctx context.Context, hashes ...string) 
 		return nil, fmt.Errorf("rtapi: free disk space: %w", err)
 	}
 	return free, nil
-}
-
-// Connections counts rTorrent's peer connections: those peers opened to it
-// (Incoming), which they can only do when its port is reachable from their
-// side, and those it opened to them (Outgoing).
-type Connections struct {
-	Incoming, Outgoing int
-}
-
-// Connections counts the connections to the peers of every torrent, in one
-// request.
-func (r *Rtorrent) Connections() (Connections, error) {
-	return r.ConnectionsContext(context.Background())
-}
-
-// ConnectionsContext is Connections with a context.
-func (r *Rtorrent) ConnectionsContext(ctx context.Context) (Connections, error) {
-	// Nested in the list, p.multicall lists each torrent's peers.
-	counts, err := listRows(ctx, r, []string{"p.multicall=,p.is_incoming"}, func(row []xmlrpcValue) (Connections, error) {
-		count, err := countPeers(row[0])
-		if err != nil {
-			return Connections{}, fmt.Errorf("rtapi: parse peer connections: %w", err)
-		}
-		return count, nil
-	})
-	if err != nil {
-		return Connections{}, err
-	}
-	var total Connections
-	for _, count := range counts {
-		total.Incoming += count.Incoming
-		total.Outgoing += count.Outgoing
-	}
-	return total, nil
-}
-
-// countPeers counts the peers a nested p.multicall lists for a torrent.
-func countPeers(peers xmlrpcValue) (count Connections, err error) {
-	list, err := peers.arrayValues()
-	if err != nil {
-		return Connections{}, err
-	}
-	for _, peer := range list {
-		value, err := peer.firstArrayValue()
-		if err != nil {
-			return Connections{}, err
-		}
-		incoming, err := value.uint64Value()
-		if err != nil {
-			return Connections{}, err
-		}
-		if incoming != 0 {
-			count.Incoming++
-		} else {
-			count.Outgoing++
-		}
-	}
-	return count, nil
 }
 
 // Download takes URL to a .torrent file to start downloading it.
@@ -1441,102 +1040,6 @@ func (r *Rtorrent) getVersion(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return client + "/" + library, nil
-}
-
-// getTrackers sets the Tracker of each of ts.
-func (r *Rtorrent) getTrackers(ctx context.Context, ts Torrents) error {
-	keys := make([]string, len(ts))
-	for i := range ts {
-		keys[i] = ts[i].Hash + ":t0"
-	}
-	answers, err := r.multicall(ctx, callEach("t.url", keys))
-	if err != nil {
-		return fmt.Errorf("rtapi: get trackers: %w", err)
-	}
-	for i, answer := range answers {
-		if ts[i].Tracker, err = parseTracker(answer); err != nil {
-			return fmt.Errorf("rtapi: get tracker %d: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// parseTracker reads the answer to t.url. Trackerless torrents, and torrents
-// removed since they were listed, answer with a missing-target fault, which is
-// reported as no tracker; every other fault is returned.
-func parseTracker(answer answer) (*url.URL, error) {
-	if answer.err != nil {
-		var fault *XMLRPCFault
-		if errors.As(answer.err, &fault) && isMissingTracker(fault) {
-			return nil, nil
-		}
-		return nil, answer.err
-	}
-	values, err := answer.value.arrayValues()
-	if err != nil || len(values) == 0 {
-		return nil, err
-	}
-	address, err := values[0].stringValue()
-	if err != nil {
-		return nil, err
-	}
-	return trackerURL(address), nil
-}
-
-// isMissingTracker reports rTorrent's faults for a tracker that is not there,
-// or whose torrent is not.
-func isMissingTracker(fault *XMLRPCFault) bool {
-	message := strings.ToLower(fault.Message)
-	return isMissingTarget(fault) || fault.Code == -501 &&
-		(strings.Contains(message, "could not find tracker") || strings.Contains(message, "no tracker"))
-}
-
-// trackerURL parses a tracker's address, which torrents can carry malformed.
-// Of one that does not parse, it keeps what names the tracker, its scheme and
-// host, and it returns nil for one without either. It returns no error, which
-// would both hide the torrent and quote the passkey in the address.
-func trackerURL(address string) *url.URL {
-	if address == "" {
-		return nil
-	}
-	if parsed, err := url.Parse(address); err == nil {
-		return parsed
-	}
-	scheme, rest, ok := strings.Cut(address, "://")
-	if !ok {
-		return nil
-	}
-	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
-		rest = rest[:end]
-	}
-	host := strings.TrimSpace(rest[strings.LastIndex(rest, "@")+1:])
-	if parsed, err := url.Parse(strings.ToLower(scheme) + "://" + host); err == nil && parsed.Host != "" {
-		return parsed
-	}
-	// The port is what is wrong with it: keep the name before it.
-	host, _, _ = strings.Cut(host, ":")
-	if parsed, err := url.Parse(strings.ToLower(scheme) + "://" + host); err == nil && parsed.Host != "" {
-		return parsed
-	}
-	return nil
-}
-
-// percentDone is done as a percentage of size, with 100% kept for all of it.
-func percentDone(size, done uint64) string {
-	if size == 0 || done >= size {
-		return "100%"
-	}
-	percentage := math.Round(float64(done)/float64(size)*1000) / 10
-	return fmt.Sprintf("%.1f%%", min(percentage, 99.9))
-}
-
-// secondsLeft is how long left bytes take at rate, rounded up, or 0 when
-// nothing is being downloaded.
-func secondsLeft(left, rate uint64) uint64 {
-	if rate == 0 || left == 0 {
-		return 0
-	}
-	return (left-1)/rate + 1
 }
 
 // send writes SCGI-formatted data and returns the connection to read the

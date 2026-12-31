@@ -106,21 +106,26 @@ stay within the 512 KiB rTorrent accepts by default.
   `SetRequestLimit` raises the limit until rTorrent restarts. Before 0.10,
   rTorrent takes at most 2 MiB, some 1.5 MB of `.torrent` file, whatever the
   limit.
-- `Torrents` asks for every torrent's details, and then, with a call per
-  torrent, for their trackers. For large libraries, `List` with
-  `ListOptions{}` skips the trackers, and `Trackers` fills them in later for
-  the torrents that need them. `ListOptions{Brief: true}` also leaves out
-  paths, labels, and when torrents were added, for programs that list torrents
-  again and again to follow them; its lists are a third smaller. `Hashes`
-  lists only info-hashes, the cheapest
-  way to see which torrents are loaded, and `Transfers` lists how much of each
-  torrent's data has been uploaded and downloaded. Those counts leave out the
-  protocol messages exchanged with peers, which rTorrent's global totals
-  (`Stats`) include; a seeding library alone receives hundreds of megabytes
-  of those a day.
-- `GetTorrent` requests only the one torrent rather than listing them all, and
-  adds how many peers it is connected to (`Peers`), and how many of those have
-  all of it (`Seeds`).
+- `Torrents` lists every torrent, with everything about it. rTorrent answers on
+  the thread that moves its data, so with thousands of torrents, ask for less
+  wherever less will do. `List` returns what its `ListOptions` say: `Fields`
+  names the parts of each torrent to ask for, such as
+  `rtapi.FieldName | rtapi.FieldState`, and `Where` has rTorrent choose the
+  torrents: those with a message (`HasMessage`), that download
+  (`IsDownloading`), upload or download right now (`IsTransferring`), have
+  their data checked (`IsChecking`), are started or not (`IsActive`,
+  `IsInactive`), or finished lately (`FinishedSince`). rTorrent 0.9.6 cannot
+  choose, so there `List` asks for every torrent and chooses itself.
+- `List` leaves out the trackers unless `ListOptions.Trackers` is set, and
+  `Trackers` fills them in later for the torrents that need them.
+- `Count` says how many torrents there are, and `Hashes` which. `Transfers`
+  lists how much of each torrent's data has been uploaded and downloaded.
+  Those counts leave out the protocol messages exchanged with peers, which
+  rTorrent's global totals (`Stats`) include; a seeding library alone receives
+  hundreds of megabytes of those a day.
+- `GetTorrent` asks for one torrent rather than listing them all, and
+  `GetTorrents` for several. They add how many peers a torrent is connected to
+  (`Peers`), and how many of those have all of it (`Seeds`).
 - Errors of calls on a torrent rTorrent does not have, such as one removed
   since it was listed, match `ErrNotFound` with `errors.Is`; timeouts and
   other faults do not.
@@ -183,9 +188,11 @@ exists.
 v1.5.0 makes calls on more than 2,000 torrents work with rTorrent's default
 request limit, and lists with malformed tracker addresses. It adds
 `BatchError`, `ErrRequestTooLarge` and `SetRequestLimit`, `Announce`,
-`ListOptions.Brief`, and `Torrent`'s `DownTotal`, `Left`, `Partial`, `Peers`,
+`ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
+`Transfer.Started`, and `Torrent`'s `DownTotal`, `Left`, `Partial`, `Peers`,
 and `Seeds`. `ETA` no longer counts skipped files. Lists use less than half the
-memory. `scgi://` and `unix://` addresses work.
+memory, and the trackers of a large library come in one request that takes
+rTorrent a fraction of the time. `scgi://` and `unix://` addresses work.
 
 Upgrading from v0:
 

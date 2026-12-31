@@ -66,6 +66,9 @@ func acknowledge(int, nestedCall) string { return result(intValue(0)) }
 // for an rTorrent with its default 512 KiB limit, every torrent once, in order.
 func TestCallsOnManyTorrentsAreSplit(t *testing.T) {
 	torrents := manyTorrents(3000)
+	for _, torrent := range torrents {
+		torrent.TrackerCount = manyTrackers // so many that each is asked for its first
+	}
 	for name, call := range map[string]func(*Rtorrent) error{
 		"d.stop":             func(r *Rtorrent) error { return r.Stop(torrents...) },
 		"d.tracker_announce": func(r *Rtorrent) error { return r.Announce(torrents...) },
@@ -239,6 +242,9 @@ func TestBatchErrorNamesWhatIsUnconfirmed(t *testing.T) {
 		t.Errorf("err = %v, want the failed request's, not the refused torrent's", err)
 	}
 	// Trackers and FreeDiskSpaces fail as a whole.
+	for _, torrent := range torrents {
+		torrent.TrackerCount = manyTrackers
+	}
 	if err := (&multicallLog{}).client(t, func(int, nestedCall) string { return "" }).Trackers(torrents); err == nil {
 		t.Error("Trackers succeeded without an answer")
 	}

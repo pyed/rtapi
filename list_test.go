@@ -3,6 +3,7 @@ package rtapi
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"reflect"
@@ -250,9 +251,10 @@ func TestListReadsPublicTorrents(t *testing.T) {
 func TestTransfersReadEachTotalFromItsField(t *testing.T) {
 	hashes := []string{testHash, strings.Repeat("B", 40)}
 	fields := map[string]func(i int) string{
-		"d.hash=":       func(i int) string { return stringValue(hashes[i]) },
-		"d.up.total=":   func(i int) string { return intValue(uint64(100 + i)) },
-		"d.down.total=": func(i int) string { return intValue(uint64(1000 + i)) },
+		"d.hash=":              func(i int) string { return stringValue(hashes[i]) },
+		"d.up.total=":          func(i int) string { return intValue(uint64(100 + i)) },
+		"d.down.total=":        func(i int) string { return intValue(uint64(1000 + i)) },
+		"d.timestamp.started=": func(i int) string { return intValue(uint64(1690000000 + i)) },
 	}
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		var rows []string
@@ -276,7 +278,7 @@ func TestTransfersReadEachTotalFromItsField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Transfer{{testHash, 100, 1000}, {strings.Repeat("B", 40), 101, 1001}}
+	want := []Transfer{{testHash, 100, 1000, 1690000000}, {strings.Repeat("B", 40), 101, 1001, 1690000001}}
 	if !slices.Equal(transfers, want) {
 		t.Fatalf("Transfers = %+v, want %+v", transfers, want)
 	}
@@ -284,45 +286,272 @@ func TestTransfersReadEachTotalFromItsField(t *testing.T) {
 	short := testClient(t, func(string, xmlrpcMethodCall) string {
 		return arrayResponse("<array><data><value>" + stringValue(testHash) + "</value></data></array>")
 	})
-	if _, err := short.Transfers(); err == nil || !strings.Contains(err.Error(), "expected 3 torrent fields, got 1") {
+	if _, err := short.Transfers(); err == nil || !strings.Contains(err.Error(), "expected 4 torrent fields, got 1") {
 		t.Fatalf("a short row gave %v", err)
 	}
 }
 
-// A brief list asks for less, and reads what it does ask for as a full one.
-func TestBriefListsLeaveOutWhatFollowingTorrentsDoesNotNeed(t *testing.T) {
-	values := torrentValues("brief", testHash)
-	values["d.down.rate"], values["d.up.rate"], values["d.up.total"], values["d.down.total"] = intValue(1), intValue(2), intValue(3), intValue(4)
-	values["d.message"], values["d.custom1"] = stringValue("Tracker: [x]"), stringValue("label")
+// List asks only for the parts it is told to, and reads them as it does when
+// it asks for everything.
+func TestListAsksOnlyForItsFields(t *testing.T) {
+	values := torrentValues("one", testHash)
+	for getter, value := range map[string]string{
+		"d.down.rate": intValue(1), "d.up.rate": intValue(2), "d.up.total": intValue(3), "d.down.total": intValue(4), "d.ratio": intValue(1500),
+		"d.message": stringValue("Tracker: [x]"), "d.custom1": stringValue("label"), "d.is_active": intValue(1), "d.complete": intValue(0),
+		"d.size_bytes": intValue(40000), "d.completed_bytes": intValue(10000), "d.wanted_chunks": intValue(1), "d.is_private": intValue(1),
+	} {
+		values[getter] = value
+	}
 	var asked []string
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
 		asked = requestedGetters(call)
 		return arrayResponse(rowOf(values, asked))
 	})
-	full, err := client.List(ListOptions{})
-	if err != nil {
-		t.Fatal(err)
+	list := func(fields Fields) Torrent {
+		t.Helper()
+		torrents, err := client.List(ListOptions{Fields: fields})
+		if err != nil || len(torrents) != 1 {
+			t.Fatalf("List = %v, %v", torrents, err)
+		}
+		return *torrents[0]
 	}
-	everything := len(asked)
-	brief, err := client.List(ListOptions{Brief: true})
-	if err != nil {
-		t.Fatal(err)
+	full := list(0)
+	if want := (Torrent{Name: "one", Hash: testHash, DownRate: 1, UpRate: 2, Size: 40000, Completed: 10000, Percent: "25.0%", ETA: 16384, Ratio: 1.5,
+		Age: 1, UpTotal: 3, DownTotal: 4, State: Error, Message: "Tracker: [x]", Path: "/remote/one", Label: "label", Directory: "/remote/one",
+		MultiFile: true, Finished: 1700000000, Started: 1690000000, Private: true, TrackerCount: 1, Left: 16384}); full != want {
+		t.Fatalf("List = %+v\nwant %+v", full, want)
 	}
-	for _, getter := range []string{"d.base_path", "d.directory", "d.is_multi_file", "d.custom1", "d.load_date", "d.timestamp.started"} {
-		if slices.Contains(asked, getter) {
-			t.Errorf("a brief list asked for %s", getter)
+
+	check := func(fields Fields, getters string, want Torrent) {
+		t.Helper()
+		want.Hash = testHash
+		if got := list(fields); got != want {
+			t.Errorf("Fields %d gave %+v\nwant %+v", fields, got, want)
+		}
+		if got := strings.Join(asked, " "); got != "d.hash"+getters {
+			t.Errorf("Fields %d asked for %s\nwant d.hash%s", fields, got, getters)
 		}
 	}
-	if len(asked) != everything-6 {
-		t.Errorf("a brief list asked for %d fields, and a full one for %d", len(asked), everything)
+	check(FieldHash, "", Torrent{})
+	check(FieldName, " d.name", Torrent{Name: full.Name})
+	check(FieldState, " d.message d.is_active d.connection_current d.hashing d.complete d.wanted_chunks",
+		Torrent{State: full.State, Message: full.Message, Partial: full.Partial})
+	check(FieldSize, " d.size_bytes d.completed_bytes d.complete d.wanted_chunks d.chunk_size",
+		Torrent{Size: full.Size, Completed: full.Completed, Percent: full.Percent, Left: full.Left})
+	check(FieldSpeed, " d.down.rate d.up.rate", Torrent{DownRate: full.DownRate, UpRate: full.UpRate})
+	check(FieldSpeed|FieldSize, " d.down.rate d.up.rate d.size_bytes d.completed_bytes d.complete d.wanted_chunks d.chunk_size",
+		Torrent{DownRate: full.DownRate, UpRate: full.UpRate, Size: full.Size, Completed: full.Completed, Percent: full.Percent, Left: full.Left, ETA: full.ETA})
+	check(FieldTotals, " d.ratio d.up.total d.down.total", Torrent{UpTotal: full.UpTotal, DownTotal: full.DownTotal, Ratio: full.Ratio})
+	check(FieldAdded, " d.load_date d.timestamp.started", Torrent{Age: full.Age, Started: full.Started})
+	check(FieldFinished, " d.timestamp.finished", Torrent{Finished: full.Finished})
+	check(FieldPath, " d.base_path d.directory d.is_multi_file", Torrent{Path: full.Path, Directory: full.Directory, MultiFile: full.MultiFile})
+	check(FieldLabel, " d.custom1", Torrent{Label: full.Label})
+	check(FieldPrivate, " d.is_private d.tracker_size", Torrent{Private: full.Private, TrackerCount: full.TrackerCount})
+	every := FieldHash
+	for field := FieldHash; field <= FieldPrivate; field <<= 1 {
+		every |= field
 	}
-	want := *full[0]
-	want.Path, want.Directory, want.MultiFile, want.Label, want.Age, want.Started = "", "", false, "", 0, 0
-	if *brief[0] != want {
-		t.Errorf("brief torrent = %+v\nwant %+v", *brief[0], want)
+	if got := list(every); got != full || len(asked) != len(torrentFields) {
+		t.Errorf("every field gave %+v, for %d getters", got, len(asked))
 	}
-	if want.Name != "brief" || want.UpTotal != 3 || want.DownTotal != 4 || want.Finished == 0 || full[0].Label != "label" || full[0].Started == 0 {
-		t.Errorf("full torrent = %+v", *full[0])
+}
+
+// A trackersFake has n torrents, each with its trackers, and counts requests
+// of each method.
+type trackersFake struct {
+	n        int
+	trackers func(i int) []string
+	refuse   string
+	mu       sync.Mutex
+	requests map[string]int
+}
+
+func (f *trackersFake) answer(t *testing.T, call xmlrpcMethodCall) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.requests == nil {
+		f.requests = make(map[string]int)
+	}
+	f.requests[call.MethodName]++
+	var rows []string
+	if call.MethodName == "system.multicall" {
+		index := make(map[string]int, f.n)
+		for i := range f.n {
+			index[benchHash(i)+":t0"] = i
+		}
+		for _, nested := range nestedCalls(call) {
+			i, known := index[nested.params[0]]
+			if nested.method != "t.url" || !known {
+				t.Errorf("unexpected call %+v", nested)
+			}
+			if trackers := f.trackers(i); len(trackers) > 0 {
+				rows = append(rows, result(stringValue(trackers[0])))
+			} else {
+				rows = append(rows, fault(-501, "Could not find tracker."))
+			}
+		}
+		return arrayResponse(rows...)
+	}
+	asked := requestedGetters(call)
+	if strings.Join(asked, " ") != "d.hash t.multicall=,t.url" {
+		t.Errorf("asked for %q", asked)
+	}
+	if f.refuse != "" {
+		return f.refuse
+	}
+	for i := range f.n {
+		var trackers []string
+		for _, tracker := range f.trackers(i) {
+			trackers = append(trackers, result(stringValue(tracker)))
+		}
+		var list strings.Builder
+		for _, tracker := range trackers {
+			list.WriteString("<value>" + tracker + "</value>")
+		}
+		rows = append(rows, "<array><data><value>"+stringValue(benchHash(i))+"</value><value><array><data>"+list.String()+"</data></array></value></data></array>")
+	}
+	return arrayResponse(rows...)
+}
+
+// The trackers of many torrents come with one list of all; those of a few, or
+// when torrents have many each, with a call for each torrent. Whichever way,
+// they are the same.
+func TestTrackersOfManyTorrentsComeInOneList(t *testing.T) {
+	const loaded = 1200
+	one := func(i int) []string {
+		if i == 7 {
+			return nil // a torrent without trackers
+		}
+		return []string{"https://" + strconv.Itoa(i) + ".invalid/announce", "udp://second.invalid"}
+	}
+	for _, test := range []struct {
+		name string
+		ask  int // how many of the torrents
+		each int // how many trackers they say they have
+		// refuse answers a request for the trackers of every torrent instead.
+		refuse string
+		want   string
+	}{
+		{"few", listedTrackers - 1, 2, "", "map[system.multicall:1]"},
+		{"many", listedTrackers, 2, "", "map[d.multicall2:1]"},
+		{"all", loaded, 0, "", "map[d.multicall2:1]"},
+		{"many trackers", listedTrackers, manyTrackers, "", "map[system.multicall:1]"},
+		{"refused", listedTrackers, 2, topLevelFault(-503, "no"), "map[d.multicall2:1 system.multicall:1]"},
+		{"too long", listedTrackers, 2, response(stringValue(strings.Repeat("x", 1<<20))), "map[d.multicall2:1 system.multicall:1]"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &trackersFake{n: loaded, trackers: one, refuse: test.refuse}
+			client := testClient(t, func(_ string, call xmlrpcMethodCall) string { return fake.answer(t, call) })
+			client.MaxResponseSize = 1 << 20
+			torrents := make(Torrents, test.ask)
+			for i := range torrents {
+				torrents[i] = &Torrent{Hash: benchHash(test.ask - 1 - i), TrackerCount: test.each}
+			}
+			if err := client.Trackers(torrents); err != nil {
+				t.Fatal(err)
+			}
+			for i, torrent := range torrents {
+				n := test.ask - 1 - i
+				if want := strconv.Itoa(n) + ".invalid"; n != 7 && (torrent.Tracker == nil || torrent.Tracker.Host != want) {
+					t.Fatalf("torrent %d has tracker %v, want %s", n, torrent.Tracker, want)
+				}
+				if n == 7 && torrent.Tracker != nil {
+					t.Errorf("a torrent without trackers got %v", torrent.Tracker)
+				}
+			}
+			if got := fmt.Sprint(fake.requests); got != test.want {
+				t.Errorf("requests = %s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+// A connection that fails is not tried again with thousands of calls.
+func TestTrackersReportAFailedList(t *testing.T) {
+	requests := 0
+	client := testClient(t, func(string, xmlrpcMethodCall) string {
+		requests++
+		return "not XML-RPC"
+	})
+	if err := client.Trackers(manyTorrents(listedTrackers)); err == nil || requests != 1 {
+		t.Fatalf("Trackers = %v after %d requests", err, requests)
+	}
+}
+
+// List has the trackers' number say how to ask for them, whatever it is asked
+// for.
+func TestListWithTrackersCountsThem(t *testing.T) {
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		if call.MethodName == "system.multicall" {
+			return arrayResponse(result(stringValue("https://one.invalid/")))
+		}
+		if got := strings.Join(requestedGetters(call), " "); got != "d.hash d.name d.is_private d.tracker_size" {
+			t.Errorf("asked for %s", got)
+		}
+		return arrayResponse(rowOf(torrentValues("one", testHash), requestedGetters(call)))
+	})
+	torrents, err := client.List(ListOptions{Fields: FieldName, Trackers: true})
+	if err != nil || len(torrents) != 1 || torrents[0].Tracker == nil || torrents[0].TrackerCount != 1 {
+		t.Fatalf("List = %+v, %v", torrents, err)
+	}
+}
+
+func TestCountAsksForTheSizeOfAView(t *testing.T) {
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		if call.MethodName != "view.size" || len(call.Params) != 2 || *call.Params[1].Value.String != "main" {
+			t.Errorf("unexpected call %+v", call)
+		}
+		return response(intValue(3000))
+	})
+	if count, err := client.Count(); err != nil || count != 3000 {
+		t.Fatalf("Count = %d, %v", count, err)
+	}
+	for name, answer := range map[string]string{"text": response(stringValue("many")), "fault": topLevelFault(-503, "no")} {
+		if count, err := testClient(t, func(string, xmlrpcMethodCall) string { return answer }).Count(); err == nil {
+			t.Errorf("%s: Count = %d", name, count)
+		}
+	}
+}
+
+// GetTorrents returns the torrents there are, in the order asked for.
+func TestGetTorrentsLeavesOutMissingOnes(t *testing.T) {
+	second := strings.Repeat("B", 40)
+	loaded := map[string]map[string]string{testHash: torrentValues("first", testHash), second: torrentValues("second", second)}
+	requests, broken := 0, ""
+	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
+		requests++
+		var results []string
+		for _, nested := range nestedCalls(call) {
+			hash, _, _ := strings.Cut(nested.params[0], ":")
+			switch values := loaded[hash]; {
+			case values == nil:
+				results = append(results, fault(-501, "Could not find info-hash."))
+			case nested.method == broken:
+				results = append(results, fault(-503, "broken"))
+			case nested.method == "t.url":
+				results = append(results, result(stringValue("https://"+hash[:4]+".invalid/")))
+			default:
+				results = append(results, result(values[nested.method]))
+			}
+		}
+		return arrayResponse(results...)
+	})
+	torrents, err := client.GetTorrents(second, strings.Repeat("C", 40), testHash)
+	if err != nil || namesIn(torrents) != "second first" || requests != 1 {
+		t.Fatalf("GetTorrents = %s, %v after %d requests", namesIn(torrents), err, requests)
+	}
+	if torrents[0].Tracker == nil || torrents[0].Tracker.Host != "bbbb.invalid" && torrents[0].Tracker.Host != "BBBB.invalid" {
+		t.Errorf("tracker = %v", torrents[0].Tracker)
+	}
+	if torrents, err := client.GetTorrents(); err != nil || len(torrents) != 0 || requests != 1 {
+		t.Errorf("no hashes gave %v, %v after %d requests", torrents, err, requests)
+	}
+	if _, err := client.GetTorrents(testHash, " "); err == nil || requests != 1 {
+		t.Errorf("an empty hash gave %v after %d requests", err, requests)
+	}
+	broken = "d.directory"
+	if _, err := client.GetTorrents(testHash, second); err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "d.directory") {
+		t.Errorf("a failed call gave %v", err)
 	}
 }
 

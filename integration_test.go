@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -152,12 +153,15 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if s.Left != 1000 || s.Partial || s.DownTotal != 0 || m.Left != 30 || m.Partial {
 		t.Errorf("Left, Partial, DownTotal = %d, %v, %d and %d, %v", s.Left, s.Partial, s.DownTotal, m.Left, m.Partial)
 	}
-	brief, err := rt.ListContext(ctx, ListOptions{Brief: true})
+	some, err := rt.ListContext(ctx, ListOptions{Fields: FieldName | FieldSize})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := find(brief, singleHash); got.Name != singleName || got.Size != 1000 || got.Left != 1000 || got.Directory != "" {
-		t.Errorf("brief list gave %+v", got)
+	if got := find(some, singleHash); got.Name != singleName || got.Size != 1000 || got.Left != 1000 || got.Directory != "" {
+		t.Errorf("a list of names and sizes gave %+v", got)
+	}
+	if count, err := rt.CountContext(ctx); err != nil || count != len(some) {
+		t.Errorf("Count = %d, %v; the list has %d", count, err, len(some))
 	}
 	transfers, err := rt.TransfersContext(ctx)
 	if err != nil {
@@ -172,14 +176,18 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if s.Tracker == nil || s.Tracker.Host != "tracker.invalid:6969" {
 		t.Errorf("tracker = %v", s.Tracker)
 	}
-	// Calls on thousands of torrents stay within rTorrent's request limit.
-	library := make(Torrents, 3000)
-	for i := range library {
-		library[i] = &Torrent{Hash: singleHash}
+	// Calls on thousands of torrents stay within rTorrent's request limit. The
+	// trackers of thousands come with the list, unless there are many each.
+	for _, each := range []int{1, manyTrackers} {
+		library := make(Torrents, 3000)
+		for i := range library {
+			library[i] = &Torrent{Hash: singleHash, TrackerCount: each}
+		}
+		if err := rt.TrackersContext(ctx, library); err != nil || library[2999].Tracker == nil || library[2999].Tracker.Host != "tracker.invalid:6969" {
+			t.Errorf("trackers of 3,000 torrents that have %d: %v, %v", each, library[2999].Tracker, err)
+		}
 	}
-	if err := rt.TrackersContext(ctx, library); err != nil || library[2999].Tracker == nil {
-		t.Errorf("trackers of 3,000 torrents: %v", err)
-	}
+	checkConditions(t, rt, address)
 	loadLarge(t, rt)
 	all, err := rt.TorrentsContext(ctx)
 	if err != nil {
@@ -192,8 +200,11 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if err != nil || got.Name != singleName || got.Tracker == nil {
 		t.Errorf("GetTorrent = %+v, %v", got, err)
 	}
-	if _, err := rt.GetTorrentContext(ctx, strings.Repeat("0", 40)); err == nil {
-		t.Error("GetTorrent found a torrent that is not loaded")
+	if _, err := rt.GetTorrentContext(ctx, strings.Repeat("0", 40)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetTorrent of a torrent that is not loaded = %v", err)
+	}
+	if got, err := rt.GetTorrentsContext(ctx, multiHash, strings.Repeat("0", 40), singleHash); err != nil || len(got) != 2 || got[0].Hash != multiHash || got[1].Name != singleName {
+		t.Errorf("GetTorrents = %v, %v", got, err)
 	}
 
 	files, err := rt.FilesContext(ctx, multiHash)
@@ -271,6 +282,114 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	hashes, err := rt.HashesContext(ctx)
 	if err != nil || slices.Contains(hashes, singleHash) || slices.Contains(hashes, multiHash) {
 		t.Fatalf("after DeleteMetadata, hashes = %v, %v", hashes, err)
+	}
+}
+
+// checkConditions loads torrents that conditions tell apart, and checks that
+// rTorrent evaluates each condition without an error, which a filter would take
+// for false, and chooses the torrents the client would.
+func checkConditions(t *testing.T, rt *Rtorrent, address string) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("rtapi"), 4000)
+	pieces := func(data []byte) string {
+		var sums strings.Builder
+		for ; len(data) > 0; data = data[min(len(data), 16384):] {
+			sum := sha1.Sum(data[:min(len(data), 16384)])
+			sums.Write(sum[:])
+		}
+		return sums.String()
+	}
+	load := func(name string, start bool) string {
+		info := map[string]any{"name": name, "length": len(data), "piece length": 16384, "pieces": pieces(data)}
+		sum := sha1.Sum(bencode(info))
+		torrent := bencode(map[string]any{"info": info, "announce": "http://" + name + ".invalid/announce"})
+		if err := rt.DownloadRawContext(ctx, torrent, &DotTorrentWithOptions{Stopped: !start, Dir: dir}); err != nil {
+			t.Fatal(err)
+		}
+		return strings.ToUpper(hex.EncodeToString(sum[:]))
+	}
+	if err := os.WriteFile(path.Join(dir, "complete"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := uint64(time.Now().Unix())
+	complete, missing, stopped := load("complete", true), load("missing", true), load("stopped", false)
+	defer func() {
+		if err := rt.DeleteMetadataContext(ctx, &Torrent{Hash: complete}, &Torrent{Hash: missing}, &Torrent{Hash: stopped}); err != nil {
+			t.Error(err)
+		}
+	}()
+	waitLoaded(t, rt, complete, missing, stopped)
+	for _, hash := range []string{complete, missing} {
+		waitStarted(t, rt, hash)
+	}
+	if err := rt.change(ctx, "d.message.set", Torrents{{Hash: stopped}}, newStringValue("Tracker: [refused, \"twice\"]")); err != nil {
+		t.Fatal(err)
+	}
+
+	old, err := NewClient(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.unfilteredMulticall = 1 // as if rTorrent could not choose
+	choose := func(client *Rtorrent, where Condition) []string {
+		torrents, err := client.ListContext(ctx, ListOptions{Where: where, Fields: FieldHash})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hashesOf(torrents)
+	}
+	conditions := maps.Clone(everyCondition)
+	conditions["FinishedSince(start)"] = FinishedSince(start)
+	conditions["FinishedSince(later)"] = FinishedSince(start + 1<<20)
+	for name, condition := range conditions {
+		// As a column of the list, a command that fails is a fault.
+		if _, err := rt.call(ctx, "d.multicall2", newStringValue(""), newStringValue("main"), newStringValue(condition.command)); err != nil {
+			t.Errorf("%s: %s: %v", name, condition.command, err)
+		}
+		// Torrents change meanwhile, as when a tracker fails, so look again.
+		var chosen, here []string
+		for range 20 {
+			if chosen, here = choose(rt, condition), choose(old, condition); slices.Equal(chosen, here) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !slices.Equal(chosen, here) {
+			t.Errorf("%s: rTorrent chose %v, and the client %v", name, chosen, here)
+		}
+		t.Logf("%s: %s chose %d", name, condition.command, len(chosen))
+	}
+	if rt.unfilteredMulticall != 0 {
+		t.Log("this rTorrent cannot choose torrents itself")
+	}
+
+	for _, test := range []struct {
+		name                       string
+		where                      Condition
+		complete, missing, stopped bool
+	}{
+		{"HasMessage", HasMessage, false, false, true},
+		{"IsDownloading", IsDownloading, false, true, false},
+		{"IsActive", IsActive, true, true, false},
+		{"IsInactive", IsInactive, false, false, true},
+		{"IsTransferring", IsTransferring, false, false, false},
+		{"FinishedSince(start)", FinishedSince(start), true, false, false},
+		{"FinishedSince(later)", FinishedSince(start + 1<<20), false, false, false},
+	} {
+		chosen := choose(rt, test.where)
+		for _, torrent := range []struct {
+			name, hash string
+			want       bool
+		}{{"complete", complete, test.complete}, {"missing", missing, test.missing}, {"stopped", stopped, test.stopped}} {
+			if test.name == "HasMessage" && torrent.hash != stopped {
+				continue // their trackers fail when they get to it
+			}
+			if got := slices.Contains(chosen, torrent.hash); got != torrent.want {
+				t.Errorf("%s of the torrent %s is %v", test.name, torrent.name, got)
+			}
+		}
 	}
 }
 

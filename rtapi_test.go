@@ -324,7 +324,7 @@ func TestParseTorrentUsesExactCountersAndCeilingETA(t *testing.T) {
 	if err := xml.Unmarshal([]byte(fragment), &value); err != nil {
 		t.Fatal(err)
 	}
-	torrent, err := parseTorrent(torrentFields, value.Array.Values)
+	torrent, err := parseTorrent(0, torrentFields, value.Array.Values)
 	if err != nil {
 		t.Fatal(err)
 	}

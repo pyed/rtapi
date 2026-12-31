@@ -58,12 +58,14 @@ func withSCGIHeader(xml string) string {
 	return fmt.Sprintf("Status: 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n%s", len(xml), xml)
 }
 
+// benchTrackerResponse is the list of every torrent's trackers.
 func benchTrackerResponse(n int) string {
-	results := make([]string, n)
-	for i := range results {
-		results[i] = result(stringValue(fmt.Sprintf("https://tracker%d.example.org:443/announce", i%40)))
+	rows := make([]string, n)
+	for i := range rows {
+		tracker := stringValue(fmt.Sprintf("https://tracker%d.example.org:443/announce", i%40))
+		rows[i] = "<array><data><value>" + stringValue(benchHash(i)) + "</value><value><array><data><value>" + result(tracker) + "</value></data></array></value></data></array>"
 	}
-	return withSCGIHeader(strings.TrimPrefix(arrayResponse(results...), "Status: 200 OK\r\nContent-Type: text/xml\r\n\r\n"))
+	return withSCGIHeader(strings.TrimPrefix(arrayResponse(rows...), "Status: 200 OK\r\nContent-Type: text/xml\r\n\r\n"))
 }
 
 func BenchmarkDecodeTorrentList(b *testing.B) {
@@ -75,7 +77,7 @@ func BenchmarkDecodeTorrentList(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		torrents, ok, err := decodeFastRows(payload, func(row []xmlrpcValue) (*Torrent, error) { return parseTorrent(torrentFields, row) })
+		torrents, ok, err := decodeFastRows(payload, func(row []xmlrpcValue) (*Torrent, error) { return parseTorrent(0, torrentFields, row) })
 		if !ok || err != nil || len(torrents) != benchTorrents {
 			b.Fatal(ok, err, len(torrents))
 		}
@@ -109,25 +111,14 @@ func benchClient(b *testing.B, respond func(payload string) []byte) *Rtorrent {
 }
 
 func BenchmarkTorrents(b *testing.B) {
-	list := []byte(benchListResponse(benchTorrents))
-	trackers := make(map[int][]byte) // by how many a request asks for
-	calls := callEach("t.url", make([]string, benchTorrents))
-	for i := range calls {
-		calls[i] = newCall("t.url", benchHash(i)+":t0")
-	}
-	for len(calls) > 0 {
-		var request bytes.Buffer
-		count := writeMulticall(&request, calls)
-		trackers[count] = []byte(benchTrackerResponse(count))
-		calls = calls[count:]
-	}
+	list, trackers := []byte(benchListResponse(benchTorrents)), []byte(benchTrackerResponse(benchTorrents))
 	client := benchClient(b, func(payload string) []byte {
-		if strings.Contains(payload, "d.multicall2") {
-			return list
+		if strings.Contains(payload, "t.url") {
+			return trackers
 		}
-		return trackers[strings.Count(payload, "t.url")]
+		return list
 	})
-	b.Logf("list response: %d KiB, tracker response: %d KiB", len(list)>>10, len(benchTrackerResponse(benchTorrents))>>10)
+	b.Logf("list response: %d KiB, tracker response: %d KiB", len(list)>>10, len(trackers)>>10)
 	b.ReportAllocs()
 	for b.Loop() {
 		torrents, err := client.TorrentsContext(context.Background())
@@ -166,14 +157,14 @@ func BenchmarkList(b *testing.B) {
 	}
 }
 
-func BenchmarkBriefList(b *testing.B) {
-	list := benchRows(benchTorrents, briefFields)
+func BenchmarkListNames(b *testing.B) {
+	list := benchRows(benchTorrents, FieldName.getters())
 	response := []byte(list)
 	client := benchClient(b, func(string) []byte { return response })
-	b.Logf("full list: %d KiB, brief list: %d KiB", len(benchListResponse(benchTorrents))>>10, len(list)>>10)
+	b.Logf("full list: %d KiB, names: %d KiB", len(benchListResponse(benchTorrents))>>10, len(list)>>10)
 	b.ReportAllocs()
 	for b.Loop() {
-		torrents, err := client.ListContext(context.Background(), ListOptions{Brief: true})
+		torrents, err := client.ListContext(context.Background(), ListOptions{Fields: FieldName})
 		if err != nil || len(torrents) != benchTorrents {
 			b.Fatal(len(torrents), err)
 		}
