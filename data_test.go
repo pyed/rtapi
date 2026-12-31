@@ -456,7 +456,8 @@ func TestMoveDataRefuses(t *testing.T) {
 		}},
 		{"something there", "out", "there is something at ", func(h *host) { h.write("out/film/b.mkv", "mine") }},
 		{"no base", "../gone/out", "there is no folder ", nil},
-		{"a file for a folder", "out/film.txt", "/out/film.txt: File exists", nil},
+		// GNU's mkdir says that the file exists, and others say it otherwise.
+		{"a file for a folder", "out/film.txt", "/out/film.txt: ", nil},
 		{"another file system", "new/out", "out are not on one file system, or it has no hard links: Invalid cross-device link", func(h *host) {
 			h.tool("ln", `echo "ln: failed to create hard link '$2' => '$1': Invalid cross-device link" >&2; exit 1`)
 		}},
