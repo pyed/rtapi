@@ -669,6 +669,9 @@ type Connections struct {
 	Incoming, Outgoing int
 }
 
+// hasPeers holds for torrents connected to a peer, which few of a library are.
+var hasPeers = nonZero("d.peers_connected")
+
 // Connections counts the connections to the peers of every torrent, in one
 // request.
 func (r *Rtorrent) Connections() (Connections, error) {
@@ -678,7 +681,7 @@ func (r *Rtorrent) Connections() (Connections, error) {
 // ConnectionsContext is Connections with a context.
 func (r *Rtorrent) ConnectionsContext(ctx context.Context) (Connections, error) {
 	// Nested in the list, p.multicall lists each torrent's peers.
-	counts, err := listRows(ctx, r, Condition{}, []string{"p.multicall=,p.is_incoming"}, func(row []xmlrpcValue) (Connections, error) {
+	counts, err := listRows(ctx, r, hasPeers, []string{"p.multicall=,p.is_incoming"}, func(row []xmlrpcValue) (Connections, error) {
 		count, err := countPeers(row[0])
 		if err != nil {
 			return Connections{}, fmt.Errorf("rtapi: parse peer connections: %w", err)

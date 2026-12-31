@@ -585,8 +585,8 @@ func TestListsFallBackPartwayWithoutRepeatingRows(t *testing.T) {
 	}
 }
 
-// Connections nests p.multicall in the torrent list, which the fake checks by
-// name, and counts each torrent's peers by p.is_incoming.
+// Connections nests p.multicall in the list of the torrents with peers, which
+// the fake checks by name, and counts each one's peers by p.is_incoming.
 func TestConnectionsCountIncomingAndOutgoingPeers(t *testing.T) {
 	// row is one torrent's row: its one field lists a [flag] per peer.
 	row := func(flags ...uint64) string {
@@ -598,8 +598,12 @@ func TestConnectionsCountIncomingAndOutgoingPeers(t *testing.T) {
 	}
 	rows := []string{row(1, 0, 1), row(), row(1)}
 	client := testClient(t, func(_ string, call xmlrpcMethodCall) string {
-		if fields := call.Params[2:]; len(fields) != 1 || *fields[0].Value.String != "p.multicall=,p.is_incoming=" {
-			t.Errorf("asked for %d fields, the first %q", len(fields), *fields[0].Value.String)
+		var parameters []string
+		for _, param := range call.Params {
+			parameters = append(parameters, *param.Value.String)
+		}
+		if got := call.MethodName + strings.Join(parameters, "|"); got != "d.multicall.filtered|main|d.peers_connected=|p.multicall=,p.is_incoming=" {
+			t.Errorf("asked %s", got)
 		}
 		return arrayResponse(rows...)
 	})
