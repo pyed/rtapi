@@ -29,9 +29,14 @@ type host struct {
 	// torrent that it takes nowhere.
 	refuses string
 
-	// hangsUp has it close the connection once it has moved something.
+	// hangsUp has it close the connection once it was asked to move something.
 	hangsUp bool
 	session string // session.path
+	// refusesTo has it refuse the next request with a call of this.
+	refusesTo string
+	// told, when set, is called once a torrent's tracker is asked about again
+	// after the torrent stopped.
+	told func()
 
 	mu       sync.Mutex
 	torrents map[string]*hosted
@@ -47,6 +52,8 @@ type hosted struct {
 	path                          string
 	active, open, checking, state bool
 	saved                         string // the directory after a crash
+	// trackers are its tracker, like knowsItRuns, each time it is asked about.
+	trackers []string
 }
 
 func newHost(t *testing.T) (*host, *Rtorrent) {
@@ -125,10 +132,18 @@ func (h *host) answer(_ string, call xmlrpcMethodCall) string {
 	switch call.MethodName {
 	case "system.multicall":
 		var results []string
-		for _, nested := range nestedCalls(call) {
+		calls := nestedCalls(call)
+		has := func(method string) bool {
+			return slices.ContainsFunc(calls, func(nested nestedCall) bool { return nested.method == method })
+		}
+		if has(h.refusesTo) {
+			h.refusesTo = ""
+			return topLevelFault(-503, "refused")
+		}
+		for _, nested := range calls {
 			results = append(results, h.nested(nested))
 		}
-		if h.hangsUp && h.changes != nil {
+		if h.hangsUp && has("branch") {
 			return ""
 		}
 		return arrayResponse(results...)
@@ -161,6 +176,18 @@ func (h *host) nested(call nestedCall) string {
 	if call.method == "f.multicall" {
 		return result(arrayValue(rowOf(map[string]string{"f.path": stringValue(torrent.name), "f.size_bytes": intValue(1),
 			"f.size_chunks": intValue(1), "f.completed_chunks": intValue(1), "f.priority": intValue(1)}, fileFields)))
+	}
+	if call.method == "t.multicall" {
+		if len(torrent.trackers) == 0 {
+			return result(trackerTable())
+		}
+		tracker := torrent.trackers[0]
+		h.changes = append(h.changes, "the tracker's state is "+tracker)
+		torrent.trackers = torrent.trackers[min(1, len(torrent.trackers)-1):]
+		if h.told != nil && !torrent.active {
+			h.told()
+		}
+		return result(trackerTable(tracker))
 	}
 	if call.method != "branch" {
 		if answer, ok := h.read(torrent, hash, call.method); ok {
@@ -389,7 +416,7 @@ func TestMoveData(t *testing.T) {
 	if want := h.root + "/films/new"; torrent.directory != want || torrent.saved != want || !torrent.active || torrent.path != want+"/"+odd {
 		t.Errorf("the torrent is %+v", torrent)
 	}
-	want := []string{"d.stop", "d.close", "d.directory_base.set", "d.start", "d.save_full_session"}
+	want := []string{"d.stop", "d.stop", "d.close", "d.directory_base.set", "d.start", "d.save_full_session"}
 	for i := range want {
 		want[i] += " " + odd
 	}
@@ -650,6 +677,59 @@ func TestMoveDataWithoutAnAnswer(t *testing.T) {
 	defer h.mu.Unlock()
 	if got := h.files(); got != "in/ out/film/a.mkv=film" || h.torrents[testHash].saved != h.root+"/out/film" {
 		t.Errorf("files are %s, and rTorrent has the torrent in %s", got, h.torrents[testHash].saved)
+	}
+}
+
+// rTorrent counts anew what a torrent uploads once it starts, so its trackers are
+// told what it did before that.
+func TestMoveDataTellsTrackersFirst(t *testing.T) {
+	h, client := newHost(t)
+	film := h.add(testHash, "a.mkv", "in", false, "in/a.mkv")
+	h.torrents[testHash].active, h.torrents[testHash].open = true, true
+	h.torrents[testHash].trackers = []string{knowsItRuns, knowsItRuns, beingTold, knowsItStops}
+	oldPause := toldPause
+	toldPause = 5 * time.Millisecond
+	defer func() { toldPause = oldPause }()
+	if err := client.MoveData(h.root, "out", film); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"the tracker's state is " + knowsItRuns, "d.stop a.mkv", "the tracker's state is " + knowsItRuns, "the tracker's state is " + beingTold,
+		"the tracker's state is " + knowsItStops, "d.stop a.mkv", "d.close a.mkv", "d.directory_base.set a.mkv", "d.start a.mkv", "d.save_full_session a.mkv"}
+	if !slices.Equal(h.changes, want) || h.files() != "in/ out/a.mkv=a.mkv" {
+		t.Errorf("with %s, it made the calls\n%s\nwant\n%s", h.files(), strings.Join(h.changes, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A torrent that was stopped to be moved runs on when it was not.
+func TestMoveDataThatIsCutShort(t *testing.T) {
+	for name, test := range map[string]struct {
+		cancels   bool // the caller gives up while the tracker is told
+		refusesTo string
+		want      []string // the calls that change something
+	}{
+		"given up":            {cancels: true, want: []string{"d.stop a.mkv", "d.start a.mkv"}},
+		"the stop is refused": {refusesTo: "d.stop"},
+		"the move is refused": {refusesTo: "branch", want: []string{"d.stop a.mkv", "d.start a.mkv"}},
+	} {
+		h, client := newHost(t)
+		film := h.add(testHash, "a.mkv", "in", false, "in/a.mkv")
+		h.torrents[testHash].active, h.torrents[testHash].open = true, true
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if test.cancels {
+			h.torrents[testHash].trackers, h.told = []string{knowsItRuns}, cancel
+		}
+		h.refusesTo = test.refusesTo
+		err := client.MoveDataContext(ctx, h.root, "out", film)
+		if err == nil || errors.Is(err, context.Canceled) != test.cancels {
+			t.Errorf("%s: %v", name, err)
+		}
+		h.mu.Lock()
+		changes := slices.DeleteFunc(h.changes, func(change string) bool { return !strings.HasPrefix(change, "d.") })
+		if torrent := h.torrents[testHash]; !torrent.active || h.files() != "in/a.mkv=a.mkv out/" || !slices.Equal(changes, test.want) {
+			t.Errorf("%s: with %s, the torrent is %+v, after %q", name, h.files(), torrent, changes)
+		}
+		h.mu.Unlock()
 	}
 }
 

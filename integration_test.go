@@ -760,7 +760,7 @@ func checkFarewell(t *testing.T, rt *Rtorrent) {
 		torrents[i], asks[i] = &Torrent{Hash: hash}, trackersOf(hash)
 	}
 	// rTorrent tells a tracker that a torrent stops once it has heard from it.
-	wait("the tracker's answers", func() bool {
+	answered := func() bool {
 		answers, err := rt.multicall(ctx, asks)
 		if err != nil {
 			t.Fatal(err)
@@ -768,15 +768,28 @@ func checkFarewell(t *testing.T, rt *Rtorrent) {
 		for _, answer := range answers {
 			if rows := answer.rows(); len(rows) != 1 || len(rows[0]) != 5 {
 				return false
-			} else if answered, err := rows[0][2].uint64Value(); err != nil || answered == 0 {
+			} else if times, err := rows[0][2].uint64Value(); err != nil || times == 0 {
 				return false
 			}
 		}
 		return true
-	})
+	}
+	wait("the tracker's answers", answered)
 	if count := heard("started", torrents); count != len(torrents) {
 		t.Errorf("the tracker heard that %d of %d torrents started", count, len(torrents))
 	}
+	// Moving one's data tells its tracker that it stops, and then that it starts.
+	if err := rt.MoveDataContext(ctx, dir, "moved", torrents[0]); err != nil {
+		t.Fatal(err)
+	}
+	moved := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.DeleteFunc(slices.Clone(events[torrents[0].Hash]), func(event string) bool { return event == "" })
+	}
+	wait("the tracker to hear of the torrent that moved", func() bool { return slices.Equal(moved(), []string{"started", "stopped", "started"}) })
+	wait("the tracker's answer to that", answered)
+
 	start := time.Now()
 	if err := rt.DeleteMetadataContext(ctx, torrents...); err != nil {
 		t.Fatal(err)

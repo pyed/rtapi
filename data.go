@@ -109,8 +109,8 @@ func (r *Rtorrent) shell(ctx context.Context, execute, script string, arguments 
 // MoveData moves the data of ts, one torrent or several with the same data,
 // into folder, a path inside base, on rTorrent's machine and as its user, and
 // has rTorrent use it there. A folder that is missing is made, but base has to
-// exist, as for MakeDirectory. Torrents that run are stopped for this and
-// started again.
+// exist, as for MakeDirectory. Torrents that run are stopped for this, once their
+// trackers know what they uploaded, as DeleteMetadata does, and started again.
 //
 // The data is renamed, never copied, so both folders have to be on one file
 // system, and one with hard links, by which a shell can tell. Nothing is
@@ -170,8 +170,19 @@ func (r *Rtorrent) moveData(ctx context.Context, base, folder string, ts []*Torr
 	if err != nil {
 		return err
 	}
+	// rTorrent counts anew what a torrent uploads when it starts, and so tells
+	// its trackers less than it did unless they were told before that.
+	hashes := make([]string, len(torrents))
+	for i, torrent := range torrents {
+		hashes[i] = torrent.Hash
+	}
+	ran, err := r.stopAndTell(ctx, hashes)
+	if err != nil {
+		return err
+	}
 	answers, err := r.multicall(ctx, calls)
 	if err != nil {
+		r.resume(ctx, ran)
 		return err
 	}
 	var refused Torrents

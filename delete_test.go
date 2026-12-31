@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +18,19 @@ const (
 	knowsItStops = "1 1 8 3 0"
 )
 
+// trackerTable is the answer to trackersOf for trackers, each like knowsItRuns.
+func trackerTable(trackers ...string) string {
+	rows := make([]string, len(trackers))
+	for i, tracker := range trackers {
+		var row []string
+		for _, field := range strings.Fields(tracker) {
+			row = append(row, "<i8>"+field+"</i8>")
+		}
+		rows[i] = arrayValue(row...)
+	}
+	return arrayValue(rows...)
+}
+
 // A farewell is an rTorrent that is asked to remove torrents.
 type farewell struct {
 	mu sync.Mutex
@@ -29,6 +41,7 @@ type farewell struct {
 	gone     string // a torrent it does not have
 	keeps    string // torrents it refuses to remove
 	fails    string // it refuses the requests that begin with a call of this
+	failsAt  int    // it refuses this request
 
 	requests []string // each a list of METHOD:INITIAL, for the hash's initial
 	at       []time.Time
@@ -65,19 +78,7 @@ func (f *farewell) client(t *testing.T, wait, pause time.Duration) *Rtorrent {
 				if len(trackers) > 1 {
 					f.trackers[hash] = trackers[1:]
 				}
-				var rows []string
-				for _, tracker := range trackers[0] {
-					var row []string
-					for _, field := range strings.Fields(tracker) {
-						number, err := strconv.ParseUint(field, 10, 64)
-						if err != nil {
-							t.Error(err)
-						}
-						row = append(row, intValue(number))
-					}
-					rows = append(rows, arrayValue(row...))
-				}
-				answers = append(answers, result(arrayValue(rows...)))
+				answers = append(answers, result(trackerTable(trackers[0]...)))
 			case "d.erase":
 				if strings.Contains(f.keeps, hash) {
 					answers = append(answers, fault(-503, "kept"))
@@ -92,7 +93,7 @@ func (f *farewell) client(t *testing.T, wait, pause time.Duration) *Rtorrent {
 		if f.onAsk != nil {
 			f.onAsk(len(f.requests))
 		}
-		if f.fails != "" && strings.HasPrefix(asked[0], f.fails) {
+		if f.fails != "" && strings.HasPrefix(asked[0], f.fails) || len(f.requests) == f.failsAt {
 			return topLevelFault(-503, "refused")
 		}
 		return arrayResponse(answers...)
@@ -242,7 +243,7 @@ func TestDeleteMetadataThatFails(t *testing.T) {
 		t.Errorf("requests when one is gone: %q", requests)
 	}
 
-	// Those it refuses to remove run on, unless they did not run.
+	// Those it refuses to remove run on, unless they did not run before.
 	three := named("ABC")
 	f = &farewell{keeps: three[0].Hash + " " + three[1].Hash, active: map[string]bool{three[1].Hash: true, three[2].Hash: true}}
 	check("some are kept", f.client(t, time.Minute, time.Millisecond).DeleteMetadata(three...), nil, "kept", hashes, nil)
@@ -250,17 +251,44 @@ func TestDeleteMetadataThatFails(t *testing.T) {
 		t.Errorf("requests when some are kept: %q", requests)
 	}
 
-	// A caller that gives up while trackers are told has nothing removed.
+	// So they do when it does not answer whether it removed them.
+	f = &farewell{fails: "d.erase", active: map[string]bool{ts[1].Hash: true}}
+	check("the removal fails", f.client(t, time.Minute, time.Millisecond).DeleteMetadata(ts...), nil, "rtapi: d.erase: ", nil, hashes)
+	if requests, _ := f.seen(); len(requests) != 3 || requests[2] != "d.start:B" {
+		t.Errorf("requests when the removal fails: %q", requests)
+	}
+
+	// And when the caller gives up while trackers are told.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	f = &farewell{active: map[string]bool{ts[0].Hash: true}, trackers: map[string][][]string{ts[0].Hash: {{knowsItRuns}}}}
 	f.onAsk = func(int) { time.AfterFunc(50*time.Millisecond, cancel) }
 	start := time.Now()
-	check("giving up", f.client(t, time.Minute, time.Minute).DeleteMetadataContext(ctx, ts...), context.Canceled, "rtapi: d.erase: ", nil, hashes)
+	check("giving up", f.client(t, time.Minute, time.Minute).DeleteMetadataContext(ctx, ts...), context.Canceled, "rtapi: d.stop: ", nil, hashes)
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("giving up took %v", took)
 	}
-	if requests, _ := f.seen(); len(requests) != 1 {
+	if requests, _ := f.seen(); len(requests) != 2 || requests[1] != "d.start:A" {
 		t.Errorf("requests after giving up: %q", requests[1:])
+	}
+}
+
+// When the request that stops the last of many torrents fails, those that were
+// stopped before start again.
+func TestDeleteMetadataStoppedHalfWay(t *testing.T) {
+	f := &farewell{active: make(map[string]bool), failsAt: 2}
+	ts := manyTorrents(1000)
+	for _, torrent := range ts {
+		f.active[torrent.Hash] = true
+	}
+	err := f.client(t, time.Minute, time.Millisecond).DeleteMetadata(ts...)
+	var batch *BatchError
+	if !errors.As(err, &batch) || len(batch.Unconfirmed) != len(ts) || len(batch.Failed) != 0 {
+		t.Fatalf("a stop that fails half way: %v", err)
+	}
+	requests, _ := f.seen()
+	stopped := strings.Count(requests[0], "d.stop:")
+	if len(requests) != 3 || stopped == 0 || stopped >= len(ts) || strings.Count(requests[2], "d.start:") != stopped || strings.Contains(requests[2], "d.erase:") {
+		t.Errorf("%d requests: %d torrents were stopped, and %d started again", len(requests), stopped, strings.Count(requests[len(requests)-1], "d.start:"))
 	}
 }

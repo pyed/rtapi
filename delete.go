@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -12,10 +13,14 @@ const (
 	eventStopped = 3 // the t.latest_event of a tracker that is, or was, told so
 )
 
-// toldWait is how long DeleteMetadata waits for trackers to be told, and
-// toldPause how long before it looks for the first time. rTorrent tells them in
-// other threads, so right after d.stop it may not have begun.
+// toldWait is how long to wait at most for trackers to be told that torrents
+// stopped, and toldPause how long before looking for the first time. rTorrent
+// tells them in other threads, so right after d.stop it may not have begun.
 var toldWait, toldPause = 5 * time.Second, 100 * time.Millisecond
+
+// resumeTimeout is how long torrents may take to start again that were stopped
+// for nothing.
+const resumeTimeout = 5 * time.Second
 
 // DeleteMetadata removes torrents from rTorrent, which leaves their data where
 // it is.
@@ -23,8 +28,9 @@ var toldWait, toldPause = 5 * time.Second, 100 * time.Millisecond
 // It stops them first, and waits up to 5 seconds for rTorrent to tell their
 // trackers. That is how trackers learn what was uploaded since the announcement
 // before it, and rTorrent 0.16 drops it for a torrent that is removed while it
-// runs. Up to 0.16.18, that can even make it crash. Torrents that it refuses to
-// remove run on, but some may be left stopped when it does not answer.
+// runs. Up to 0.16.18, that can even make it crash. Torrents that are not
+// removed after all, as when ctx ends or rTorrent refuses, run on; only when
+// rTorrent does not answer may some be left stopped.
 func (r *Rtorrent) DeleteMetadata(ts ...*Torrent) error {
 	return r.DeleteMetadataContext(context.Background(), ts...)
 }
@@ -42,20 +48,17 @@ func (r *Rtorrent) DeleteMetadataContext(ctx context.Context, ts ...*Torrent) er
 	err = r.change(ctx, ts, newCall("d.erase"))
 	var batch *BatchError
 	if errors.As(err, &batch) {
-		var refused []*Torrent
-		for _, hash := range ran {
-			if why := batch.Failed[hash]; why != nil && !errors.Is(why, ErrNotFound) {
-				refused = append(refused, &Torrent{Hash: hash})
-			}
-		}
-		_ = r.change(ctx, refused, newCall("d.start")) // err says what went wrong
+		r.resume(ctx, slices.DeleteFunc(ran, func(hash string) bool {
+			return batch.Failed[hash] == nil && !slices.Contains(batch.Unconfirmed, hash)
+		}))
 	}
 	return err
 }
 
-// stopAndTell stops torrents, and waits until rTorrent has told the trackers of
-// those that ran, which it returns, or for toldWait. It fails only when rTorrent
-// does not answer: a torrent that cannot be stopped is one that is gone.
+// stopAndTell stops torrents, and returns those that ran once rTorrent has told
+// their trackers, or after toldWait. It fails when rTorrent does not answer or
+// ctx is done, and then has started again those it knows to have run. A torrent
+// that cannot be stopped is one that is gone, which is no failure.
 func (r *Rtorrent) stopAndTell(ctx context.Context, hashes []string) (ran []string, err error) {
 	const each = 3
 	calls := make([]methodCall, 0, each*len(hashes))
@@ -63,35 +66,45 @@ func (r *Rtorrent) stopAndTell(ctx context.Context, hashes []string) (ran []stri
 		calls = append(calls, newCall("d.is_active", hash), trackersOf(hash), newCall("d.stop", hash))
 	}
 	answers, err := r.multicall(ctx, calls)
-	if err != nil {
-		return nil, err
-	}
 	var telling []string
-	for i, hash := range hashes {
+	for i := range len(answers) / each {
 		if answers[each*i].number() == 0 {
 			continue
 		}
-		ran = append(ran, hash)
+		ran = append(ran, hashes[i])
 		if answers[each*i+1].untold() {
-			telling = append(telling, hash)
+			telling = append(telling, hashes[i])
 		}
 	}
+	if err == nil {
+		r.waitTold(ctx, telling)
+		err = ctx.Err()
+	}
+	if err != nil {
+		r.resume(ctx, ran)
+		return nil, err
+	}
+	return ran, nil
+}
 
-	waiting, cancel := context.WithTimeout(ctx, toldWait)
+// waitTold waits until rTorrent has told the trackers of stopped torrents that
+// they are, but no longer than toldWait, nor when it does not say.
+func (r *Rtorrent) waitTold(ctx context.Context, telling []string) {
+	ctx, cancel := context.WithTimeout(ctx, toldWait)
 	defer cancel()
 	for pause := toldPause; len(telling) > 0; pause *= 2 {
 		select {
-		case <-waiting.Done():
-			return ran, nil
+		case <-ctx.Done():
+			return
 		case <-time.After(pause):
 		}
-		calls = calls[:0]
-		for _, hash := range telling {
-			calls = append(calls, trackersOf(hash))
+		calls := make([]methodCall, len(telling))
+		for i, hash := range telling {
+			calls[i] = trackersOf(hash)
 		}
-		answers, err := r.multicall(waiting, calls)
+		answers, err := r.multicall(ctx, calls)
 		if err != nil {
-			return ran, nil // whether rTorrent still answers shows when they are removed
+			return
 		}
 		untold := telling[:0]
 		for i, hash := range telling {
@@ -101,7 +114,18 @@ func (r *Rtorrent) stopAndTell(ctx context.Context, hashes []string) (ran []stri
 		}
 		telling = untold
 	}
-	return ran, nil
+}
+
+// resume starts torrents that were stopped for something that did not come
+// about, even if that is because ctx is done.
+func (r *Rtorrent) resume(ctx context.Context, hashes []string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resumeTimeout)
+	defer cancel()
+	torrents := make([]*Torrent, len(hashes))
+	for i, hash := range hashes {
+		torrents[i] = &Torrent{Hash: hash}
+	}
+	_ = r.change(ctx, torrents, newCall("d.start")) // the caller has an error to return
 }
 
 // trackersOf asks for a torrent's trackers, as untold reads them.

@@ -151,9 +151,10 @@ stay within the 512 KiB rTorrent accepts by default.
   `Start` then starts it.
 - `MoveData` moves the data of a torrent, or of several that share it, to
   another folder on rTorrent's machine, where rTorrent goes on with it. It
-  stops the torrent, renames its data, and starts it again, all within one
-  request, and when any of that fails, everything is where it was. Data is never
-  copied or overwritten, so both folders have to be on one file system.
+  stops the torrent and has its trackers told, as `DeleteMetadata` does, and
+  then renames its data and starts it again within one request. When any of that
+  fails, everything is where it was. Data is never copied or overwritten, so
+  both folders have to be on one file system.
 - `Metainfo` returns the `.torrent` file that rTorrent keeps of a torrent in its
   session directory, magnet links included once they have their metadata. It
   holds what rTorrent has no command for, such as the hashes of the pieces.
