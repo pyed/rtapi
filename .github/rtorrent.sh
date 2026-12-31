@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the rTorrent that CI tests with, from the packages of $FROM: ubuntu,
-# alpine, or arch. It answers at $RUNNER_TEMP/rtorrent/rpc.socket. rtapi and
-# rtelegram have the same script.
+# alpine, or arch. It answers at $RUNNER_TEMP/rtorrent/rpc.socket, and logs the
+# groups that $LOG names. rtapi and rtelegram have the same script.
 #
 #   rtorrent.sh install   gets it
 #   rtorrent.sh start     starts it, with the torrents it had when it stopped
@@ -48,7 +48,6 @@ directory.default.set = $rt/downloads
 session.path.set = $rt/session
 session.use_lock.set = no
 network.scgi.open_local = $rt/rpc.socket
-network.port_range.set = 50000-50010
 dht.mode.set = disable
 protocol.pex.set = no
 protocol.encryption.set = none
@@ -67,7 +66,8 @@ start)
     run=(docker run --rm --name rtorrent --network host --user "$(id -u):$(id -g)" -e "HOME=$rt"
       -v "$RUNNER_TEMP:$RUNNER_TEMP" -v /tmp:/tmp rtorrent)
   fi
-  "${run[@]}" rtorrent -n -o import="$rt/rtorrent.rc" >> "$rt/output.log" 2>&1 < /dev/null &
+  # The command for the range of ports changed its name.
+  "${run[@]}" rtorrent -n -p 50000-50010 -o import="$rt/rtorrent.rc" >> "$rt/output.log" 2>&1 < /dev/null &
   echo $! > "$rt/rtorrent.pid"
   for _ in $(seq 100); do
     [ ! -e "$rt/rpc.socket" ] || break
@@ -77,11 +77,8 @@ start)
     cat "$rt/output.log"
     exit 1
   fi
-  # Versions call these by different names, and refuse those of others. Not
-  # peer_list_events: with that, 0.16.12 logs from memory it has freed when it
-  # removes a torrent, which can end it.
-  for group in torrent_info torrent_events storage_info storage_events tracker_debug tracker_events tracker_requests \
-    connection_debug connection_hanshake connection_handshake; do
+  # A version refuses the names of groups that only others have.
+  for group in ${LOG-}; do
     ask log.add_output "" "$group" log > /dev/null 2>&1 || true
   done
   ;;
@@ -119,7 +116,7 @@ froze)
 
 said)
   tail -n 50 "$rt/output.log"
-  tail -n 400 "$rt/rtorrent.log"
+  [ ! -e "$rt/rtorrent.log" ] || tail -n 400 "$rt/rtorrent.log"
   ;;
 
 *)
