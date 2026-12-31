@@ -34,6 +34,14 @@ type multicallLog struct {
 	sizes    []int
 }
 
+// seen returns the requests so far. A dropped connection ends a request
+// before the fake is done with it, so the log is read under its lock.
+func (l *multicallLog) seen() [][]nestedCall {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.requests)
+}
+
 func (l *multicallLog) client(t *testing.T, answer func(request int, call nestedCall) string) *Rtorrent {
 	return testClient(t, func(payload string, call xmlrpcMethodCall) string {
 		l.mu.Lock()
@@ -77,7 +85,7 @@ func TestCallsOnManyTorrentsAreSplit(t *testing.T) {
 		}
 		var called []string
 		total := 0
-		for i, calls := range log.requests {
+		for i, calls := range log.seen() {
 			if log.sizes[i] > maxMulticall {
 				t.Errorf("%s: request %d is %d bytes", name, i, log.sizes[i])
 			}
@@ -92,8 +100,8 @@ func TestCallsOnManyTorrentsAreSplit(t *testing.T) {
 		if !slices.Equal(called, hashesOf(torrents)) {
 			t.Errorf("%s: called on %d torrents, not on each once in order", name, len(called))
 		}
-		if want := total/maxMulticall + 1; len(log.requests) != want {
-			t.Errorf("%s: %d bytes took %d requests, want %d", name, total, len(log.requests), want)
+		if want := total/maxMulticall + 1; len(log.seen()) != want {
+			t.Errorf("%s: %d bytes took %d requests, want %d", name, total, len(log.seen()), want)
 		}
 	}
 	for i, torrent := range torrents {
@@ -174,8 +182,8 @@ func TestBatchErrorNamesEachTorrentThatFailed(t *testing.T) {
 	if !errors.As(err, &batch) {
 		t.Fatalf("Start = %v, want a *BatchError", err)
 	}
-	if len(batch.Failed) != 2 || len(batch.Unconfirmed) != 0 || len(log.requests) != 2 {
-		t.Fatalf("Failed = %v, Unconfirmed = %d, after %d requests", batch.Failed, len(batch.Unconfirmed), len(log.requests))
+	if len(batch.Failed) != 2 || len(batch.Unconfirmed) != 0 || len(log.seen()) != 2 {
+		t.Fatalf("Failed = %v, Unconfirmed = %d, after %d requests", batch.Failed, len(batch.Unconfirmed), len(log.seen()))
 	}
 	var fault *XMLRPCFault
 	if !errors.As(batch.Failed[refused], &fault) || fault.Code != -503 || !errors.Is(batch.Failed[gone], ErrNotFound) {
@@ -219,9 +227,9 @@ func TestBatchErrorNamesWhatIsUnconfirmed(t *testing.T) {
 	if !errors.As(err, &batch) {
 		t.Fatalf("Stop = %v, want a *BatchError", err)
 	}
-	first := len(log.requests[0])
-	if len(log.requests) != 2 || !slices.Equal(batch.Unconfirmed, hashesOf(torrents[first:])) {
-		t.Errorf("after %d requests, %d unconfirmed; want 2, and the %d after the first request", len(log.requests), len(batch.Unconfirmed), len(torrents)-first)
+	first := len(log.seen()[0])
+	if len(log.seen()) != 2 || !slices.Equal(batch.Unconfirmed, hashesOf(torrents[first:])) {
+		t.Errorf("after %d requests, %d unconfirmed; want 2, and the %d after the first request", len(log.seen()), len(batch.Unconfirmed), len(torrents)-first)
 	}
 	if len(batch.Failed) != 1 || batch.Failed[benchHash(5)] == nil {
 		t.Errorf("Failed = %v", batch.Failed)

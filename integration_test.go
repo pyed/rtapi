@@ -281,7 +281,9 @@ func loadLarge(t *testing.T, rt *Rtorrent) {
 	const pieces = 30_000
 	info := map[string]any{"name": "large", "length": pieces * 16384, "piece length": 16384, "pieces": strings.Repeat("\x02", 20*pieces)}
 	sum := sha1.Sum(bencode(info))
-	data, hash := bencode(map[string]any{"info": info}), strings.ToUpper(hex.EncodeToString(sum[:]))
+	// rTorrent refuses a torrent without trackers when DHT is off, as in CI.
+	data := bencode(map[string]any{"info": info, "announce": "http://large.invalid/announce"})
+	hash := strings.ToUpper(hex.EncodeToString(sum[:]))
 	err := rt.DownloadRaw(data, &DotTorrentWithOptions{Stopped: true})
 	t.Logf("loading a %d-byte .torrent file: %v", len(data), err)
 	if errors.Is(err, ErrRequestTooLarge) {
