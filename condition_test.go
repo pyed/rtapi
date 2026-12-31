@@ -20,6 +20,7 @@ var everyCondition = map[string]Condition{
 	"IsActive":             IsActive,
 	"IsInactive":           IsInactive,
 	"not running":          notRunning,
+	"half started":         halfStarted,
 	"FinishedSince(1000)":  FinishedSince(1000),
 	"conditions in quotes": allOf(IsTransferring, anyOf(IsChecking, allOf(HasMessage, FinishedSince(1000)))),
 }
@@ -127,7 +128,9 @@ func everyTorrentCommands(fn func(torrentCommands)) {
 	for _, getter := range []string{"d.wanted_chunks", "d.is_active", "d.up.rate", "d.down.rate", "d.hashing"} {
 		texts[getter] = []any{int64(0), int64(1), int64(700)}
 	}
-	texts["d.hashing_failed"] = []any{int64(0), int64(1)}
+	for _, getter := range []string{"d.hashing_failed", "d.state", "d.timestamp.started"} {
+		texts[getter] = []any{int64(0), int64(1)}
+	}
 	texts["d.timestamp.finished"] = []any{int64(0), int64(999), int64(1000), int64(1001), int64(1 << 40)}
 	getters := slices.Sorted(maps.Keys(texts))
 	values := make(torrentCommands)
@@ -184,7 +187,8 @@ func conditionValue(value any) *xmlrpcValue {
 // What each condition means, by the torrents it is to choose.
 func TestConditionsChooseWhatTheySay(t *testing.T) {
 	idle := torrentCommands{"d.message": "", "d.wanted_chunks": int64(0), "d.is_active": int64(1),
-		"d.up.rate": int64(0), "d.down.rate": int64(0), "d.hashing": int64(0), "d.hashing_failed": int64(0), "d.timestamp.finished": int64(500)}
+		"d.up.rate": int64(0), "d.down.rate": int64(0), "d.hashing": int64(0), "d.hashing_failed": int64(0),
+		"d.state": int64(1), "d.timestamp.started": int64(400), "d.timestamp.finished": int64(500)}
 	for _, test := range []struct {
 		name string
 		with torrentCommands
@@ -193,9 +197,11 @@ func TestConditionsChooseWhatTheySay(t *testing.T) {
 		{"idle", nil, []string{"IsActive"}},
 		{"uploading", torrentCommands{"d.up.rate": int64(9)}, []string{"IsActive", "IsTransferring"}},
 		{"downloading", torrentCommands{"d.wanted_chunks": int64(3), "d.down.rate": int64(9)}, []string{"IsActive", "IsDownloading", "IsTransferring"}},
-		{"stopped halfway", torrentCommands{"d.wanted_chunks": int64(3), "d.is_active": int64(0)}, []string{"IsInactive", "not running"}},
+		{"stopped halfway", torrentCommands{"d.wanted_chunks": int64(3), "d.is_active": int64(0), "d.state": int64(0)}, []string{"IsInactive", "not running"}},
+		{"paused", torrentCommands{"d.is_active": int64(0)}, []string{"IsInactive", "half started", "not running"}},
+		{"never started", torrentCommands{"d.is_active": int64(0), "d.state": int64(0), "d.timestamp.started": int64(0)}, []string{"IsInactive", "half started", "not running"}},
 		{"checking", torrentCommands{"d.hashing": int64(1), "d.is_active": int64(0)}, []string{"IsChecking", "IsInactive"}},
-		{"unreadable", torrentCommands{"d.hashing": int64(1), "d.hashing_failed": int64(1), "d.is_active": int64(0)}, []string{"IsChecking", "IsInactive", "MayHaveError", "not running"}},
+		{"unreadable", torrentCommands{"d.hashing": int64(1), "d.hashing_failed": int64(1), "d.is_active": int64(0)}, []string{"IsChecking", "IsInactive", "MayHaveError", "half started", "not running"}},
 		{"refused", torrentCommands{"d.message": "Tracker: [x]"}, []string{"HasMessage", "IsActive", "MayHaveError"}},
 		{"finished then", torrentCommands{"d.timestamp.finished": int64(1000)}, []string{"FinishedSince(1000)", "IsActive"}},
 	} {

@@ -515,6 +515,8 @@ func checkStart(t *testing.T, rt *Rtorrent) {
 	if !slices.Equal(made, []string{odd, "kept", "not"}) {
 		t.Errorf("the folder holds %q", made)
 	}
+	do("d.start", rt.change(ctx, Torrents{{Hash: lost}}, newCall("d.stop"), newCall("d.start")))
+	t.Logf("a torrent whose folder was made runs after d.stop and d.start: %v", settled(lost).Active)
 	started("a torrent whose folder was made", lost)
 
 	// As the schedule in rTorrent's example configuration does.

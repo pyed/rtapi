@@ -167,6 +167,15 @@ func newStringValue(val string) xmlrpcValue {
 	return xmlrpcValue{String: &v}
 }
 
+// newListValue is an array of strings.
+func newListValue(vals ...string) xmlrpcValue {
+	list := new(xmlrpcArray)
+	for _, val := range vals {
+		list.Values = append(list.Values, newStringValue(val))
+	}
+	return xmlrpcValue{Array: list}
+}
+
 func newIntValue(val int64) xmlrpcValue {
 	return xmlrpcValue{I8: &val}
 }
@@ -991,20 +1000,35 @@ func (r *Rtorrent) StopContext(ctx context.Context, ts ...*Torrent) error {
 	return r.change(ctx, ts, newCall("d.stop"))
 }
 
-// notRunning holds for torrents that rTorrent neither runs nor has in line for
-// a check of their data, after which it runs those that are started.
-var notRunning = allOf(zero("d.is_active"), anyOf(zero("d.hashing"), nonZero("d.hashing_failed")))
+var (
+	// notRunning holds for torrents that rTorrent neither runs nor has in line
+	// for a check of their data, after which it runs those that are started.
+	notRunning = allOf(zero("d.is_active"), anyOf(zero("d.hashing"), nonZero("d.hashing_failed")))
+	// halfStarted holds for those it has down as started, or never ran.
+	halfStarted = allOf(notRunning, anyOf(nonZero("d.state"), zero("d.timestamp.started")))
+	// restart has rTorrent put a torrent that does not run in a state from
+	// which d.start starts it. It ignores d.start for one it has down as
+	// started, so that is stopped. One it failed to start, as when the disk it
+	// goes on was not mounted, stays open without its files, and fails again
+	// until it is closed. Others stay open, as a closed torrent has its files
+	// looked at before it starts.
+	restart = methodCall{"branch", []xmlrpcValue{
+		newStringValue(halfStarted.command), newListValue("d.close=", "d.stop="),
+		newStringValue(notRunning.command), newStringValue("d.stop="),
+	}}
+)
 
-// Start takes a *Torrent or more to 'd.start' it/them. rTorrent does nothing
-// about one it has down as started, though it can be paused, or closed because
-// its disk filled up, or have failed to start, so those are stopped first.
+// Start takes a *Torrent or more to 'd.start' it/them. That alone does nothing
+// for a torrent that rTorrent was told to start before and does not run, because
+// it is paused, or was closed when its disk filled up, or could not be started.
+// Start starts those as well.
 func (r *Rtorrent) Start(ts ...*Torrent) error {
 	return r.StartContext(context.Background(), ts...)
 }
 
 // StartContext is Start with a context.
 func (r *Rtorrent) StartContext(ctx context.Context, ts ...*Torrent) error {
-	return r.change(ctx, ts, newCall("branch", notRunning.command, "d.stop="), newCall("d.start"))
+	return r.change(ctx, ts, restart, newCall("d.start"))
 }
 
 // Check takes a *Torrent or more to 'd.check_hash' it/them.

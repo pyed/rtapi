@@ -653,9 +653,16 @@ func nestedCalls(call xmlrpcMethodCall) []nestedCall {
 				nested.method = *member.Value.String
 			case "params":
 				for _, param := range member.Value.Array.Values {
-					if param.I8 != nil {
+					switch {
+					case param.I8 != nil:
 						nested.params = append(nested.params, strconv.FormatInt(*param.I8, 10))
-					} else {
+					case param.Array != nil:
+						var list []string
+						for _, item := range param.Array.Values {
+							list = append(list, *item.String)
+						}
+						nested.params = append(nested.params, fmt.Sprint(list))
+					default:
 						nested.params = append(nested.params, *param.String)
 					}
 				}

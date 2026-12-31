@@ -214,7 +214,7 @@ func TestBatchErrorNamesEachTorrentThatFailed(t *testing.T) {
 
 // rTorrent ignores d.start for a torrent it has down as started, so Start has
 // it stopped first if it does not run, and only d.start says how that went.
-func TestStartStopsWhatDoesNotRunFirst(t *testing.T) {
+func TestStartClearsTheWayFirst(t *testing.T) {
 	torrents := manyTorrents(1000) // two calls each, in several requests
 	var log multicallLog
 	client := log.client(t, func(request int, call nestedCall) string {
@@ -240,14 +240,10 @@ func TestStartStopsWhatDoesNotRunFirst(t *testing.T) {
 	}
 	for i, torrent := range torrents {
 		first, second := calls[2*i], calls[2*i+1]
-		if first.method != "branch" || !slices.Equal(first.params, []string{torrent.Hash, notRunning.command, "d.stop="}) ||
+		if first.method != "branch" || !slices.Equal(first.params, []string{torrent.Hash, halfStarted.command, "[d.close= d.stop=]", notRunning.command, "d.stop="}) ||
 			second.method != "d.start" || !slices.Equal(second.params, []string{torrent.Hash}) {
 			t.Fatalf("torrent %d was started with %v and %v", i, first, second)
 		}
-	}
-	const command = `and={not=$d.is_active=,"or={not=$d.hashing=,d.hashing_failed=}"}`
-	if notRunning.command != command {
-		t.Errorf("the condition is %s, want %s", notRunning.command, command)
 	}
 
 	// A torrent between two requests, of which the second fails, may have been
