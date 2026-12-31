@@ -117,9 +117,9 @@ func named(letters string) []*Torrent {
 
 func TestDeleteMetadataTellsTrackersFirst(t *testing.T) {
 	const pause = 40 * time.Millisecond
-	ts := named("ABCDE")
+	ts := named("ABCDEF")
 	f := &farewell{
-		active: map[string]bool{ts[0].Hash: true, ts[1].Hash: true, ts[3].Hash: true, ts[4].Hash: true},
+		active: map[string]bool{ts[0].Hash: true, ts[1].Hash: true, ts[3].Hash: true},
 		trackers: map[string][][]string{
 			// It takes a moment before rTorrent begins to tell a tracker.
 			ts[0].Hash: {{knowsItRuns}, {knowsItRuns}, {beingTold}, {knowsItStops}},
@@ -129,8 +129,9 @@ func TestDeleteMetadataTellsTrackersFirst(t *testing.T) {
 			// This one does not run, so rTorrent has nothing to tell.
 			ts[2].Hash: {{knowsItRuns}},
 			ts[3].Hash: {{"0 1 0 0 0", knowsItRuns, "1 2 1 0 0"}, {knowsItStops, "1 2 1 3 1"}, {knowsItStops, "1 2 2 3 0"}},
-			// Here somebody else just stopped it.
+			// Somebody else just stopped this one, and that one long ago.
 			ts[4].Hash: {{beingTold}, {knowsItStops}},
+			ts[5].Hash: {{knowsItStops, "1 1 7 2 1"}},
 		},
 	}
 	client := f.client(t, 10*time.Second, pause)
@@ -140,11 +141,11 @@ func TestDeleteMetadataTellsTrackersFirst(t *testing.T) {
 	requests, at := f.seen()
 	want := []string{
 		"d.is_active:A t.multicall:A d.stop:A d.is_active:B t.multicall:B d.stop:B d.is_active:C t.multicall:C d.stop:C " +
-			"d.is_active:D t.multicall:D d.stop:D d.is_active:E t.multicall:E d.stop:E",
+			"d.is_active:D t.multicall:D d.stop:D d.is_active:E t.multicall:E d.stop:E d.is_active:F t.multicall:F d.stop:F",
 		"t.multicall:A t.multicall:D t.multicall:E",
 		"t.multicall:A t.multicall:D",
 		"t.multicall:A",
-		"d.erase:A d.erase:B d.erase:C d.erase:D d.erase:E",
+		"d.erase:A d.erase:B d.erase:C d.erase:D d.erase:E d.erase:F",
 	}
 	if !slices.Equal(requests, want) {
 		t.Fatalf("requests:\n%s\nwant:\n%s", strings.Join(requests, "\n"), strings.Join(want, "\n"))

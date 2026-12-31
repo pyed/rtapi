@@ -26,11 +26,12 @@ const resumeTimeout = 5 * time.Second
 // it is.
 //
 // It stops them first, and waits up to 5 seconds for rTorrent to tell their
-// trackers. That is how trackers learn what was uploaded since the announcement
-// before it, and rTorrent 0.16 drops it for a torrent that is removed while it
-// runs. Up to 0.16.18, that can even make it crash. Torrents that are not
-// removed after all, as when ctx ends or rTorrent refuses, run on; only when
-// rTorrent does not answer may some be left stopped.
+// trackers, also those of torrents that were stopped just before. That is how
+// trackers learn what was uploaded since the announcement before it, and rTorrent
+// 0.16 drops it for a torrent that is removed while it runs. Up to 0.16.18, that
+// can even make it crash. Torrents that are not removed after all, as when ctx
+// ends or rTorrent refuses, run on; only when rTorrent does not answer may some be
+// left stopped.
 func (r *Rtorrent) DeleteMetadata(ts ...*Torrent) error {
 	return r.DeleteMetadataContext(context.Background(), ts...)
 }
@@ -68,11 +69,11 @@ func (r *Rtorrent) stopAndTell(ctx context.Context, hashes []string) (ran []stri
 	answers, err := r.multicall(ctx, calls)
 	var telling []string
 	for i := range len(answers) / each {
-		if answers[each*i].number() == 0 {
-			continue
+		runs := answers[each*i].number() != 0
+		if runs {
+			ran = append(ran, hashes[i])
 		}
-		ran = append(ran, hashes[i])
-		if answers[each*i+1].untold() {
+		if answers[each*i+1].untold(runs) {
 			telling = append(telling, hashes[i])
 		}
 	}
@@ -106,7 +107,7 @@ func (r *Rtorrent) waitTold(ctx context.Context, telling []string) {
 		}
 		untold := telling[:0]
 		for i, hash := range telling {
-			if answers[i].untold() {
+			if answers[i].untold(true) {
 				untold = append(untold, hash)
 			}
 		}
@@ -142,9 +143,10 @@ func trackersOf(hash string) methodCall {
 }
 
 // untold reports whether a torrent, by the answer to trackersOf, has a tracker
-// that is yet to be told that it stopped. rTorrent tells those that answered it
-// since the torrent started.
-func (a answer) untold() bool {
+// that is yet to be told that it stopped, or, unless it ran until now, one that is
+// being told: somebody stopped it a moment ago. rTorrent tells those that
+// answered it since the torrent started.
+func (a answer) untold(ran bool) bool {
 	for _, row := range a.rows() {
 		var fields [5]uint64
 		for i, value := range row {
@@ -153,7 +155,7 @@ func (a answer) untold() bool {
 			}
 		}
 		enabled, kind, answered, event, busy := fields[0] != 0, fields[1], fields[2] != 0, fields[3], fields[4] != 0
-		if enabled && kind != trackerDHT && answered && (event != eventStopped || busy) {
+		if enabled && kind != trackerDHT && answered && (busy && event == eventStopped || ran && event != eventStopped) {
 			return true
 		}
 	}

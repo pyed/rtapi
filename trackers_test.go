@@ -424,6 +424,8 @@ func TestReplaceTrackersOfATorrentThatGoes(t *testing.T) {
 // be busy.
 func TestReplaceTrackersLooksAgain(t *testing.T) {
 	b := newRetrackBench(t)
+	brief := toldWait
+	toldWait = 20 * time.Second // however long five looks take
 	torrent := b.load("A", nil, Tracker{Address: "http://one.invalid/", Enabled: true}, Tracker{Address: oldTracker, Enabled: true, Busy: true})
 	looks, wrong := 0, false
 	b.onLook = func(torrent *hosted) {
@@ -465,7 +467,7 @@ func TestReplaceTrackersLooksAgain(t *testing.T) {
 	}
 
 	// One that stays busy is disabled all the same after a while.
-	b.changes, b.onLook = nil, nil
+	b.changes, b.onLook, toldWait = nil, nil, brief
 	stuck := b.load("B", nil, Tracker{Address: oldTracker, Enabled: true, Busy: true})
 	start := time.Now()
 	if err := b.client.ReplaceTrackers(moveTracker, stuck); err != nil {
