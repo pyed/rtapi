@@ -234,9 +234,10 @@ are complete before rTorrent has opened it. It adds `BatchError`, `HTTPError`,
 `ListOptions.Fields` and `ListOptions.Where`, `Count`, `GetTorrents`,
 `Transfer.Started`, `Stats.Session` and `Stats.Time`, and `Torrent`'s `Active`,
 `DownTotal`, `Left`, `MainTracker`, `Partial`, `Peers`, and `Seeds`. `ETA` no
-longer counts skipped files, and `Tracker` skips trackers that are disabled. Lists use less than half the memory, and the trackers of a large
-library come in one request that takes rTorrent a fraction of the time.
-`scgi://` and `unix://` addresses work.
+longer counts skipped files, and `Tracker` skips trackers that are disabled.
+Lists use less than half the memory, and the trackers of a large library come in
+one request that takes rTorrent a fraction of the time. `scgi://` and `unix://`
+addresses work.
 
 Upgrading from v0:
 
