@@ -616,6 +616,17 @@ func isTooLarge(fault *XMLRPCFault) bool {
 	return strings.Contains(fault.Message, "request too large") || strings.Contains(fault.Message, "Content size exceeds")
 }
 
+// HTTPError is what the web server at an http or https address answers when it
+// does not pass on what rTorrent says: that the credentials are wrong, say, or
+// that rTorrent behind it does not answer.
+type HTTPError struct {
+	Address    string // without credentials
+	Status     string // such as "502 Bad Gateway"
+	StatusCode int
+}
+
+func (e *HTTPError) Error() string { return "POST " + e.Address + ": " + e.Status }
+
 // XMLRPCFault is an error returned by rTorrent.
 type XMLRPCFault struct {
 	Code    int64
@@ -1201,7 +1212,7 @@ func (r *Rtorrent) post(ctx context.Context, req string) (io.ReadCloser, int64, 
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
-		err := fmt.Errorf("POST %s: %s", r.address, response.Status)
+		var err error = &HTTPError{Address: r.address, Status: response.Status, StatusCode: response.StatusCode}
 		if response.StatusCode == http.StatusRequestEntityTooLarge {
 			err = markedError{err, ErrRequestTooLarge}
 		}

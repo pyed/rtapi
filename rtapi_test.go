@@ -864,7 +864,9 @@ func TestHTTPTransportPostsXMLRPCWithBasicAuth(t *testing.T) {
 	}
 	address.User = url.UserPassword("alice", "wrong-"+password)
 	_, err = NewRtorrent(address.String())
-	if err == nil || !strings.Contains(err.Error(), "401") || leaks(err, password) {
+	var refused *HTTPError
+	if !errors.As(err, &refused) || refused.StatusCode != http.StatusUnauthorized || refused.Status != "401 Unauthorized" ||
+		refused.Address != server.URL+"/RPC2" || !strings.Contains(err.Error(), "401") || leaks(err, password) {
 		t.Fatalf("expected a 401 without the password, got %v", err)
 	}
 
